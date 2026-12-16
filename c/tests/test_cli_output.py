@@ -1,11 +1,14 @@
 import importlib.util
+import io
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
 import types
 import unittest
+from contextlib import redirect_stderr
 from importlib.machinery import SourceFileLoader
 from pathlib import Path
 from unittest import mock
@@ -53,6 +56,30 @@ class CliOutputLanguageTest(unittest.TestCase):
         self.assertIn("config.json is missing", result.stdout)
         self.assertIn("disk", result.stdout)
         self.assertIn("engine", result.stdout)
+
+    def test_info_without_config_names_no_engine(self):
+        """A directory of shards without config.json used to show the GLM engine
+        as if it were the one to run: the family is unknown, so the engine is
+        unknown, and the line must say what to copy where."""
+        with tempfile.TemporaryDirectory() as model:
+            for i in (1, 2):
+                (Path(model) / f"model-0000{i}-of-00002.safetensors").write_bytes(b"\0" * 8)
+            result = self.run_cli("info", "--model", model)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("unknown until config.json is present", result.stdout)
+        self.assertIn("2 shard(s) found here", result.stdout)
+        self.assertIn("model.safetensors.index.json", result.stdout)
+        self.assertNotIn("ready", result.stdout)
+        self.assertNotIn("not built", result.stdout)
+
+    def test_chat_without_config_says_what_to_copy(self):
+        with tempfile.TemporaryDirectory() as model:
+            (Path(model) / "tokenizer.json").write_text("{}", encoding="utf-8")
+            result = self.run_cli("run", "--model", model, "hello")
+        self.assertNotEqual(result.returncode, 0)
+        out = result.stdout + result.stderr
+        self.assertIn("cannot read config.json", out)
+        self.assertIn("coli picks the engine from config.json", out)
 
     def test_info_reads_registered_nested_text_config(self):
         with tempfile.TemporaryDirectory() as model:
@@ -159,7 +186,7 @@ class ChatCapForwardingTest(unittest.TestCase):
                 pass
 
         model = tempfile.mkdtemp()
-        self.addCleanup(lambda: subprocess.run(["rm", "-rf", model], check=False))
+        self.addCleanup(shutil.rmtree, model, ignore_errors=True)
         (Path(model) / "config.json").write_text(json.dumps({"model_type": "inkling"}))
         args = types.SimpleNamespace(model=model, cap=cap, ngen=256, api_key=None,
                                      no_attach=True, attach=None)
@@ -242,6 +269,29 @@ class BannerModelLineTest(unittest.TestCase):
                 line = self.line({"model_type": model_type, "n_routed_experts": 8})
                 self.assertTrue(line.startswith(expected), line)
 
+    def test_qwen_checkpoints_are_named_by_geometry(self):
+        """One model_type, two sizes: the banner must not call a 2.4T a 35B (#1045)."""
+        thirty_five = {"model_type": "qwen3_5_moe_text", "num_hidden_layers": 40,
+                       "num_experts": 256, "hidden_size": 2048}
+        two_point_four = {"model_type": "qwen3_5_moe_text", "num_hidden_layers": 92,
+                          "num_experts": 512, "hidden_size": 8192}
+        self.assertTrue(self.line(thirty_five).startswith("Qwen3.6-35B-A3B · 35B MoE"),
+                        self.line(thirty_five))
+        line = self.line(two_point_four)
+        self.assertTrue(line.startswith("Qwen3.8-2.4T-A95B · 2.4T MoE"), line)
+        self.assertNotIn("35B", line)
+        # the HF repo nests the text config under text_config; the family
+        # config, not the root, is what carries the geometry
+        wrapped = {"model_type": "qwen3_5_moe", "text_config": two_point_four}
+        self.assertTrue(self.line(wrapped).startswith("Qwen3.8-2.4T-A95B"), self.line(wrapped))
+        # a geometry the registry does not recognise names itself, with its
+        # own numbers -- a tiny fixture is not "Qwen3.6-35B-A3B"
+        tiny = {"model_type": "qwen3_5_moe_text", "num_hidden_layers": 8,
+                "num_experts": 8, "hidden_size": 64}
+        line = self.line(tiny)
+        self.assertTrue(line.startswith("qwen3_5_moe_text · 8L x 8E MoE"), line)
+        self.assertNotIn("35B", line)
+
     def test_deepseek_v4_is_not_read_as_glm(self):
         """The regression this exists for: a non-GLM checkpoint said GLM-5.2."""
         line = self.line({"model_type": "deepseek_v4", "n_routed_experts": 256})
@@ -250,9 +300,9 @@ class BannerModelLineTest(unittest.TestCase):
 
     def test_unknown_model_states_its_own_type(self):
         """No forcing into the roster: an unknown checkpoint speaks for itself."""
-        line = self.line({"model_type": "qwen3_moe", "num_hidden_layers": 48,
+        line = self.line({"model_type": "mixtral", "num_hidden_layers": 48,
                           "n_routed_experts": 128})
-        self.assertIn("qwen3_moe", line)
+        self.assertIn("mixtral", line)
         self.assertIn("48L x 128E", line)
         self.assertNotIn("GLM", line)
 
@@ -315,8 +365,9 @@ class OmpThreadsForEveryEngineTest(unittest.TestCase):
     """Launchers size shared engines; V4 delegates to its loader-aware runtime.
 
     #805's physical-core default still covers the memory-bound sister engines.
-    DeepSeek V4 instead reserves logical CPUs for its expert-loader workers in
-    v4_omp_reserve_loader_cpus(), unless the operator overrides or disables it.
+    DeepSeek V4 sizes its own team in v4_omp_reserve_loader_cpus() (the physical
+    cores with SMT, the loaders on the siblings; else the logical CPUs less its
+    expert-loader workers), unless the operator overrides or disables it.
     """
 
     @classmethod
@@ -331,7 +382,21 @@ class OmpThreadsForEveryEngineTest(unittest.TestCase):
                                      temp=None, cap=None)
 
     def test_other_engines_get_physical_cores(self):
-        with mock.patch("resource_plan.physical_cpu_count", return_value=6):
+        with mock.patch("resource_plan.physical_cpu_count", return_value=6), \
+             mock.patch("resource_plan.performance_core_count", return_value=None), \
+             mock.patch("resource_plan.cgroup_cpu_quota", return_value=None), \
+             mock.patch("resource_plan.allowed_cpu_count", return_value=None):
+            for arch in ("inkling", "kimi", "olmoe"):
+                with self.subTest(arch=arch):
+                    env = self.coli.env_for_engine(self.args(), arch)
+                    self.assertEqual(env.get("OMP_NUM_THREADS"), "6")
+
+    def test_a_hybrid_cpu_gets_its_performance_cores(self):
+        with mock.patch.dict(os.environ, {}, clear=True), \
+             mock.patch("resource_plan.physical_cpu_count", return_value=14), \
+             mock.patch("resource_plan.performance_core_count", return_value=6), \
+             mock.patch("resource_plan.cgroup_cpu_quota", return_value=None), \
+             mock.patch("resource_plan.allowed_cpu_count", return_value=None):
             for arch in ("inkling", "kimi", "olmoe"):
                 with self.subTest(arch=arch):
                     env = self.coli.env_for_engine(self.args(), arch)
@@ -354,6 +419,26 @@ class OmpThreadsForEveryEngineTest(unittest.TestCase):
         self.assertEqual(env.get("GOMP_SPINCOUNT"), "200000")
         self.assertEqual(env.get("OMP_DYNAMIC"), "FALSE")
 
+    def test_v4_libomp_team_sleeps_when_idle_on_windows(self):
+        # OMP_WAIT_POLICY=active alone makes LLVM's libomp spin forever (#341, #2286)
+        with mock.patch.dict(os.environ, {}, clear=True), \
+             mock.patch.object(self.coli.sys, "platform", "win32"):
+            env = self.coli.env_for_engine(self.args(), "deepseek_v4")
+        self.assertEqual(env.get("OMP_WAIT_POLICY"), "active")
+        self.assertEqual(env.get("KMP_BLOCKTIME"), "200")
+        self.assertNotIn("OMP_PROC_BIND", env)
+
+    def test_v4_blocktime_only_for_an_active_team_on_windows(self):
+        # libomp gives passive its blocktime 0 only while KMP_BLOCKTIME is unset;
+        # macOS's libomp is left as it was (#707)
+        for platform, environ in (("win32", {"OMP_WAIT_POLICY": " Passive"}),
+                                  ("darwin", {}), ("linux", {})):
+            with self.subTest(platform=platform), \
+                 mock.patch.dict(os.environ, environ, clear=True), \
+                 mock.patch.object(self.coli.sys, "platform", platform):
+                env = self.coli.env_for_engine(self.args(), "deepseek_v4")
+                self.assertNotIn("KMP_BLOCKTIME", env)
+
     def test_explicit_setting_still_wins(self):
         with mock.patch.dict(os.environ, {"OMP_NUM_THREADS": "3"}, clear=True), \
              mock.patch("resource_plan.physical_cpu_count",
@@ -364,17 +449,243 @@ class OmpThreadsForEveryEngineTest(unittest.TestCase):
     def test_kill_switch_is_honoured(self):
         with mock.patch.dict(os.environ, {"COLI_NO_OMP_TUNE": "1"}, clear=True):
             env = self.coli.env_for_engine(self.args(), "deepseek_v4")
-        for key in ("OMP_NUM_THREADS", "OMP_WAIT_POLICY", "GOMP_SPINCOUNT",
+        for key in ("OMP_NUM_THREADS", "OMP_WAIT_POLICY", "GOMP_SPINCOUNT", "KMP_BLOCKTIME",
                     "OMP_DYNAMIC", "OMP_PROC_BIND", "OMP_PLACES"):
             self.assertNotIn(key, env)
 
-    def test_qwen38_rejects_gpu_and_vram_flags_before_binary_detection(self):
-        gpu_args = self.args();gpu_args.gpu="0";gpu_args.vram=0
-        with self.assertRaisesRegex(SystemExit, "CPU only.*--gpu"):
-            self.coli.env_for_engine(gpu_args, "qwen38")
-        vram_args = self.args();vram_args.gpu=None;vram_args.vram=4
-        with self.assertRaisesRegex(SystemExit, "CPU only.*--vram"):
-            self.coli.env_for_engine(vram_args, "qwen38")
+    def test_qwen38_gpu_flags_need_the_cuda_build(self):
+        """qwen38 has a GPU path now (expert tier, dense trunk), so --gpu and
+        --vram are no longer refused up front as "CPU only". On a CPU-only
+        binary they fail the way every accelerated engine's do: by asking for
+        the CUDA build. cuda_binary() is mocked so the test does not depend on
+        what happens to be built next to it; vulkan_binary() too, since a VK=1
+        build takes --gpu (#2127)."""
+        with mock.patch.object(self.coli, "cuda_binary", return_value=None), \
+             mock.patch.object(self.coli, "vulkan_binary", return_value=False):
+            gpu_args = self.args();gpu_args.gpu="0";gpu_args.vram=0
+            with self.assertRaisesRegex(SystemExit, "--gpu needs a GPU build:.*no CUDA or Vulkan backend"):
+                self.coli.env_for_engine(gpu_args, "qwen38")
+            vram_args = self.args();vram_args.gpu=None;vram_args.vram=4
+            with self.assertRaisesRegex(SystemExit, "--vram needs the CUDA build:.*CPU-only"):
+                self.coli.env_for_engine(vram_args, "qwen38")
+
+    def vulkan_engine(self):
+        """A VK=1 engine without CUDA: the Vulkan loader's names compiled in (what
+        doctor.cuda_linkage reads, #2081), no CUDA runtime or backend DLL."""
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        engine = Path(directory.name, "engine.exe")
+        engine.write_bytes(b"MZ ... [VK] ... vulkan-1.dll ... libvulkan.so.1 ...")
+        return str(engine)
+
+    def vulkan_env(self, arch, gpu, environ=None, **fields):
+        """env_for_engine for that engine (the GLM path through env_for)."""
+        a = self.args(); a.gpu = gpu; a.vram = 0
+        for key, value in fields.items(): setattr(a, key, value)
+        engine = self.vulkan_engine()
+        with mock.patch.dict(os.environ, environ or {}, clear=True), \
+             mock.patch("resource_plan.physical_cpu_count", return_value=6), \
+             mock.patch("resource_plan.performance_core_count", return_value=None), \
+             mock.patch("doctor.vulkan_loader_present", return_value=True), \
+             mock.patch.object(self.coli, "engine_for", return_value=engine), \
+             mock.patch.object(self.coli, "GLM", engine):
+            return self.coli.env_for_engine(a, arch)
+
+    def test_gpu_on_a_vulkan_build_selects_the_vulkan_device(self):
+        """#2127: a VK=1 engine without CUDA refused `--gpu 1` as "the engine binary
+        is CPU-only", so the only way to the second card was COLI_VK_DEV=1 by hand.
+        --gpu now selects the Vulkan device (a second index: COLI_VK_DEV2) and sets
+        none of the CUDA variables; --gpu none turns Vulkan off as well."""
+        glm = dict(policy="quality", topp=0, topk=0, repin=0, auto_tier=False)
+        for arch, fields in (("qwen36", {}), ("glm", glm)):
+            with self.subTest(arch=arch):
+                one = self.vulkan_env(arch, "1", **fields)
+                self.assertEqual((one["COLI_VULKAN"], one["COLI_VK_DEV"]), ("1", "1"))
+                for key in ("COLI_VK_DEV2", "COLI_CUDA", "COLI_GPUS", "CUDA_DENSE"):
+                    self.assertNotIn(key, one)
+                two = self.vulkan_env(arch, "1,0", {"COLI_VK_DEV": "0"}, **fields)
+                self.assertEqual((two["COLI_VK_DEV"], two["COLI_VK_DEV2"]), ("1", "0"))
+                auto = self.vulkan_env(arch, "auto", {"COLI_VK_DEV": "0", "COLI_VK_DEV2": "auto"}, **fields)
+                self.assertEqual(auto["COLI_VULKAN"], "1")
+                self.assertNotIn("COLI_VK_DEV", auto)
+                self.assertNotIn("COLI_VK_DEV2", auto)
+                off = self.vulkan_env(arch, "none", {"COLI_VULKAN": "1"}, **fields)
+                self.assertEqual((off["COLI_VULKAN"], off["COLI_CUDA"]), ("0", "0"))
+                with self.assertRaisesRegex(SystemExit, "one or two device indices"):
+                    self.vulkan_env(arch, "0,1,2", **fields)
+                with self.assertRaisesRegex(SystemExit, "second device must differ"):
+                    self.vulkan_env(arch, "0,0", **fields)
+                with self.assertRaisesRegex(SystemExit, "--vram needs the CUDA build:.*COLI_VK_TIER_GB"):
+                    self.vulkan_env(arch, None, vram=4, **fields)
+
+    def test_glm_auto_tier_on_a_vulkan_build(self):
+        """#2127, GLM with --auto-tier: --vram set CUDA_EXPERT_GB, which a Vulkan engine
+        never reads, where the same flag without --auto-tier is refused; and the plan line
+        said "CPU" while --gpu ran the expert tier on the Vulkan card."""
+        glm = dict(policy="quality", topp=0, topk=0, repin=0, auto_tier=True,
+                   no_tune_profile=True, kv_slots=1)
+        with self.assertRaisesRegex(SystemExit, "--vram needs the CUDA build:.*COLI_VK_TIER_GB"):
+            self.vulkan_env("glm", "0", vram=4, **glm)
+        # a device without a name (a vulkaninfo record with none) reads "device"
+        for name, label in (("Test GPU", "· Vulkan Test GPU"), (None, "· Vulkan device")):
+            plan = {"vulkan": {"name": name, "type": "discrete"},
+                    "tiers": {"ram": {"budget_bytes": 8 << 30, "cache_slots_per_layer": 8},
+                              "vram": {"devices": [], "budget_bytes": 0}}}
+            err = io.StringIO()
+            with mock.patch.object(self.coli, "resource_request", return_value=(0, 4096, [0], 0)), \
+                 mock.patch("resource_plan.build_plan", return_value=plan), \
+                 mock.patch("resource_plan.environment_for_plan", side_effect=lambda p, e, *x, **k: e), \
+                 redirect_stderr(err):
+                env = self.vulkan_env("glm", "0", **glm)
+            self.assertEqual((env["COLI_VULKAN"], env["COLI_VK_DEV"]), ("1", "0"))
+            self.assertNotIn("CUDA_EXPERT_GB", env)
+            self.assertIn(label, err.getvalue())
+
+    def test_a_cuda_vulkan_build_without_its_dll_takes_gpu_on_vulkan(self):
+        """A Windows VK=1 engine that also loads a CUDA backend DLL runs on Vulkan when
+        that DLL is missing, but --gpu refused it: a CUDA_DLL=1 VK=1 build without
+        coli_cuda.dll ("no CUDA or Vulkan backend"), and the main archive's
+        deepseek_v4.exe without coli_cuda_dsv4*.dll ("build coli_cuda_dsv4.dll")."""
+        for arch, image in (("qwen36", b"MZ ... coli_cuda.dll ... [VK] ... vulkan-1.dll ..."),
+                            ("deepseek_v4", b"MZ ... [DSV4 CUDA] ... [VK] ... vulkan-1.dll ...")):
+            with self.subTest(arch=arch):
+                directory = tempfile.TemporaryDirectory()
+                self.addCleanup(directory.cleanup)
+                engine = Path(directory.name, "engine.exe")
+                engine.write_bytes(image)
+                a = self.args(); a.gpu = "0"; a.vram = 0
+                with mock.patch("sys.platform", "win32"), \
+                     mock.patch.dict(os.environ, {}, clear=True), \
+                     mock.patch("resource_plan.physical_cpu_count", return_value=6), \
+                     mock.patch("resource_plan.performance_core_count", return_value=None), \
+                     mock.patch("doctor.vulkan_loader_present", return_value=True), \
+                     mock.patch.object(self.coli, "engine_for", return_value=str(engine)):
+                    self.assertFalse(self.coli.cuda_binary(str(engine)))
+                    self.assertTrue(self.coli.vulkan_binary(str(engine)))
+                    env = self.coli.env_for_engine(a, arch)
+                    # --vram names the Vulkan tier's budget, not the CUDA build
+                    vram_args = self.args(); vram_args.gpu = None; vram_args.vram = 4
+                    with self.assertRaisesRegex(SystemExit, "--vram needs the CUDA build:.*COLI_VK_TIER_GB"):
+                        self.coli.env_for_engine(vram_args, arch)
+                self.assertEqual((env["COLI_VULKAN"], env["COLI_VK_DEV"]), ("1", "0"))
+                self.assertNotIn("COLI_CUDA", env)
+        # the image fallback is Windows only: on Linux a CUDA build without its runtime
+        # does not start at all, so it stays refused
+        with mock.patch("sys.platform", "linux"), \
+             mock.patch("doctor._runtime_linkage", return_value={"linked": False, "missing": True}):
+            self.assertFalse(self.coli.vulkan_binary(str(engine)))
+
+    def test_auto_tier_plans_the_vulkan_device_gpu_selects(self):
+        """#2127: the plan behind --auto-tier sized the first discrete Vulkan card and
+        a CUDA tier on nvidia-smi's index 1; it sizes COLI_VK_DEV's device, no CUDA tier."""
+        seen = []
+        def plan(*args, **kwargs):
+            seen.append((args[3], kwargs.get("env") or {}))
+            return {}
+        fields = dict(auto_tier=True, no_tune_profile=True, policy="quality", kv_slots=1)
+        with mock.patch.object(self.coli, "resource_request", return_value=(0, 4096, [1], 0)), \
+             mock.patch("resource_plan.build_plan", side_effect=plan), \
+             mock.patch("resource_plan.environment_for_plan", side_effect=lambda p, e, **k: e):
+            env = self.vulkan_env("qwen36", "1", {"COLI_VULKAN": "1"}, **fields)
+            self.vulkan_env("qwen36", "none", {"COLI_VULKAN": "1"}, **fields)
+        self.assertEqual(env["COLI_VK_DEV"], "1")
+        (devices, plan_env), (_, off_env) = seen
+        self.assertEqual(devices, [])
+        self.assertEqual((plan_env["COLI_VULKAN"], plan_env["COLI_VK_DEV"]), ("1", "1"))
+        self.assertEqual(off_env["COLI_VULKAN"], "0")
+
+    def test_tune_plans_the_vulkan_device_gpu_selects(self):
+        """#2127: `coli tune --gpu 1` built its plan before the launch environment,
+        from the CUDA inventory and the first discrete Vulkan card."""
+        seen = []
+        def plan(*args, **kwargs):
+            seen.append((args[3], kwargs.get("env") or {}))
+            raise ValueError("planned")
+        with tempfile.TemporaryDirectory() as model:
+            Path(model, "config.json").write_text(json.dumps({"model_type": "qwen3_5_text"}),
+                                                  encoding="utf-8")
+            a = types.SimpleNamespace(model=model, gpu="1", vram=0, ram=0, ctx=0, policy="quality",
+                                      kv_slots=1, tokens=16, timeout=900, min_gain=0.03)
+            with mock.patch.dict(os.environ, {}, clear=True), \
+                 mock.patch.object(self.coli, "need_model"), \
+                 mock.patch.object(self.coli, "resource_request", return_value=(0, 4096, [1], 0)), \
+                 mock.patch("doctor.vulkan_loader_present", return_value=True), \
+                 mock.patch.object(self.coli, "engine_for", return_value=self.vulkan_engine()), \
+                 mock.patch("resource_plan.build_plan", side_effect=plan):
+                with self.assertRaisesRegex(SystemExit, "cannot create tuning plan.*planned"):
+                    self.coli.cmd_tune(a)
+        [(devices, plan_env)] = seen
+        self.assertEqual(devices, [])
+        self.assertEqual((plan_env["COLI_VULKAN"], plan_env["COLI_VK_DEV"]), ("1", "1"))
+
+
+class ServerRestartingTest(unittest.TestCase):
+    """#2290: a coli serve whose engine died answers /health 503 "restarting" while it
+    starts the engine again; coli chat waits for that server instead of starting a second."""
+
+    @classmethod
+    def setUpClass(cls):
+        loader = SourceFileLoader("coli_restart_under_test", str(CLI))
+        spec = importlib.util.spec_from_loader(loader.name, loader)
+        cls.coli = importlib.util.module_from_spec(spec)
+        loader.exec_module(cls.coli)
+
+    def _health_server(self, code, status):
+        import http.server
+        import threading
+
+        class Health(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                body = json.dumps({"status": status}).encode()
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *_args):
+                pass
+        server = http.server.HTTPServer(("127.0.0.1", 0), Health)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(thread.join, 2)
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        return f"http://127.0.0.1:{server.server_port}"
+
+    def test_only_a_503_restarting_counts(self):
+        for code, status, expected in ((503, "restarting", True), (503, "engine_down", False),
+                                       (200, "ok", False)):
+            with self.subTest(code=code, status=status):
+                self.assertIs(self.coli.server_restarting(self._health_server(code, status)),
+                              expected)
+        # nothing listening: no server, not a restarting one
+        import socket
+        with socket.socket() as sock:
+            sock.bind(("127.0.0.1", 0))
+            port = sock.getsockname()[1]
+        self.assertFalse(self.coli.server_restarting(f"http://127.0.0.1:{port}", timeout=0.5))
+
+    def test_chat_waits_for_a_restarting_server_and_attaches(self):
+        coli = self.coli
+
+        class FakeSpinner:
+            def __init__(self, *_a, **_k):
+                pass
+            def start(self):
+                pass
+            def stop(self):
+                pass
+        args = types.SimpleNamespace(model=None, api_key=None, no_attach=False, attach=None)
+        with mock.patch.object(coli, "server_probe", side_effect=[None, None, "flint-colibri"]), \
+             mock.patch.object(coli, "server_restarting", side_effect=[True, True, True]), \
+             mock.patch.object(coli, "server_model_entry", return_value={}), \
+             mock.patch.object(coli, "banner"), \
+             mock.patch.object(coli, "chat_attached") as attached, \
+             mock.patch.object(coli, "Spinner", FakeSpinner), \
+             mock.patch.object(coli.time, "sleep"):
+            coli.cmd_chat(args)
+        attached.assert_called_once_with(args, "http://127.0.0.1:8000", "flint-colibri")
 
 
 class ContextFlagHonestyTest(unittest.TestCase):

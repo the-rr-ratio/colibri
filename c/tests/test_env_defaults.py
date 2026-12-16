@@ -6,10 +6,13 @@ Carica `coli` come modulo (ha la guardia __main__) e verifica il contratto:
 - COLI_NO_OMP_TUNE spegne SOLO il blocco OMP, non i default I/O
 - non-win32: env_for non tocca nulla di tutto questo
 """
+import contextlib
 import importlib.machinery
 import importlib.util
+import io
 import os
 import json
+import struct
 import subprocess
 import sys
 import tempfile
@@ -59,7 +62,13 @@ class EnvDefaultsTest(unittest.TestCase):
         self.assertEqual(e["PIPE"], "1")
         self.assertEqual(e["PILOT_REAL"], "1")
         self.assertEqual(e["OMP_WAIT_POLICY"], "active")
+        self.assertEqual(e["KMP_BLOCKTIME"], "200")  # libomp (clang): no endless idle spin
         self.assertNotIn("OMP_PROC_BIND", e)  # MinGW libgomp: niente affinity
+
+    def test_passive_keeps_libomp_blocktime_zero(self):
+        # libomp gives passive its blocktime 0 only while KMP_BLOCKTIME is unset
+        e = self.env_for_with({"OMP_WAIT_POLICY": "passive"}, "win32")
+        self.assertNotIn("KMP_BLOCKTIME", e)
 
     def test_explicit_override_wins(self):
         e = self.env_for_with({"DIRECT": "0", "PIPE": "0"}, "win32")
@@ -70,14 +79,73 @@ class EnvDefaultsTest(unittest.TestCase):
     def test_kill_switch_scope_is_omp_only(self):
         e = self.env_for_with({"COLI_NO_OMP_TUNE": "1"}, "win32")
         self.assertNotIn("OMP_WAIT_POLICY", e)
+        self.assertNotIn("KMP_BLOCKTIME", e)
         self.assertNotIn("OMP_NUM_THREADS", e)
         self.assertEqual(e["DIRECT"], "1")   # i default I/O restano attivi
         self.assertEqual(e["PIPE"], "1")
 
     def test_non_windows_untouched(self):
         e = self.env_for_with({}, "linux")
-        for k in ("DIRECT", "PIPE", "PILOT_REAL", "OMP_WAIT_POLICY"):
+        for k in ("DIRECT", "PIPE", "PILOT_REAL", "OMP_WAIT_POLICY", "KMP_BLOCKTIME"):
             self.assertNotIn(k, e)
+
+
+class AutoTierKillSwitchTest(unittest.TestCase):
+    """--auto-tier on the GLM path: the plan's team under COLI_NO_OMP_TUNE.
+
+    env_for sets no team of its own under the kill switch (above), and the
+    sibling launcher takes the plan's team out again under it. The model is the
+    smallest one build_plan reads; the machine is 48 cores under a CPU quota of
+    7.65, so the launcher's team and the plan's are both 7. Its free memory is
+    given too: under the Windows platform a host with no /proc/meminfo would
+    otherwise be asked through the Windows API."""
+
+    def team(self, environ, windows_gpu=False):
+        """OMP_NUM_THREADS as the engine gets it. `windows_gpu`: no --auto-tier, the
+        plan a bare Windows launch builds when it finds a card for its CUDA build."""
+        with tempfile.TemporaryDirectory() as tmp:
+            model = Path(tmp)
+            (model / "config.json").write_text(json.dumps({
+                "model_type": "glm_moe_dsa", "num_hidden_layers": 2, "n_routed_experts": 2,
+                "kv_lora_rank": 4, "qk_rope_head_dim": 2, "qk_nope_head_dim": 3,
+                "v_head_dim": 5, "num_attention_heads": 2}), encoding="utf-8")
+            header, end = {}, 0
+            for name, size in (("model.embed_tokens.weight", 100),
+                               ("model.layers.0.self_attn.q_a_proj.weight", 200),
+                               ("model.layers.1.mlp.experts.0.gate_proj.weight", 30),
+                               ("model.layers.1.mlp.experts.0.up_proj.weight", 30)):
+                header[name] = {"dtype": "U8", "shape": [size], "data_offsets": [end, end + size]}
+                end += size
+            raw = json.dumps(header).encode()
+            (model / "model.safetensors").write_bytes(struct.pack("<Q", len(raw)) + raw + bytes(end))
+            launch = args(model=str(model), auto_tier=not windows_gpu,
+                          gpu=None if windows_gpu else "none", kv_slots=1,
+                          no_tune_profile=True, cap=None)
+            card = {"index": 0, "name": "card", "total_bytes": 16 << 30, "free_bytes": 15 << 30}
+            with mock.patch.dict(os.environ, {"HOME": tmp, **environ}, clear=True), \
+                 mock.patch.object(sys, "platform", "win32" if windows_gpu else "linux"), \
+                 mock.patch.object(coli, "cuda_binary", return_value=windows_gpu), \
+                 mock.patch.object(coli, "vulkan_binary", return_value=False), \
+                 mock.patch("resource_plan.discover_gpus", return_value=[card]), \
+                 mock.patch("resource_plan.memory_available", return_value=64 << 30), \
+                 mock.patch("resource_plan.performance_core_count", return_value=None), \
+                 mock.patch("resource_plan.physical_cpu_count", return_value=48), \
+                 mock.patch("resource_plan.cgroup_cpu_quota", return_value=7.65), \
+                 mock.patch("resource_plan.allowed_cpu_count", return_value=None), \
+                 contextlib.redirect_stderr(io.StringIO()):
+                return coli.env_for(launch).get("OMP_NUM_THREADS")
+
+    def test_the_kill_switch_keeps_the_plan_from_choosing_a_team(self):
+        self.assertIsNone(self.team({"COLI_NO_OMP_TUNE": "1"}))
+
+    def test_without_the_kill_switch_the_team_is_set(self):
+        self.assertEqual(self.team({}), "7")
+
+    def test_a_team_asked_for_by_name_stays_under_the_kill_switch(self):
+        self.assertEqual(self.team({"COLI_NO_OMP_TUNE": "1", "OMP_NUM_THREADS": "24"}), "24")
+
+    def test_the_kill_switch_holds_for_the_plan_of_a_bare_windows_launch(self):
+        self.assertIsNone(self.team({"COLI_NO_OMP_TUNE": "1"}, windows_gpu=True))
 
 
 class SiblingPlanRefusalTest(unittest.TestCase):
@@ -297,20 +365,45 @@ class CudaAutoEnableTest(unittest.TestCase):
         self.assertNotIn("CUDA_EXPERT_GB", e)
 
 
+class CudaDeviceOrderTest(unittest.TestCase):
+    """#2887: --gpu and the setup name nvidia-smi's indices (the PCI bus order); the CUDA runtime counts
+    the fastest device first unless CUDA_DEVICE_ORDER says otherwise, so on two V100s beside a Quadro
+    P2000 --gpu 1,2 opened a V100 and the P2000. Every engine's environment asks for the bus order."""
+
+    def test_the_bus_order_unless_the_user_set_one(self):
+        self.assertEqual(coli.cuda_device_order({})["CUDA_DEVICE_ORDER"], "PCI_BUS_ID")
+        self.assertEqual(coli.cuda_device_order({"CUDA_DEVICE_ORDER": "FASTEST_FIRST"})["CUDA_DEVICE_ORDER"],
+                         "FASTEST_FIRST")
+
+    def test_glm_engine_environment(self):
+        e = CudaAutoEnableTest()._env_for("win32", cuda=True, gpus=[
+            {"index": 1, "name": "Tesla V100-SXM2-16GB", "total_bytes": 16 << 30, "free_bytes": 15 << 30},
+            {"index": 2, "name": "Tesla V100-SXM2-16GB", "total_bytes": 16 << 30, "free_bytes": 15 << 30}])
+        self.assertEqual(e["CUDA_DEVICE_ORDER"], "PCI_BUS_ID")
+        self.assertEqual(e["COLI_GPUS"], "1,2")
+
+    def test_sibling_engine_environment(self):
+        a = args(cluster_workers=None, cluster_coordinator=None)
+        with mock.patch.dict(os.environ, {}, clear=True):
+            self.assertEqual(coli.env_for_engine(a, "glm53")["CUDA_DEVICE_ORDER"], "PCI_BUS_ID")
+        with mock.patch.dict(os.environ, {"CUDA_DEVICE_ORDER": "FASTEST_FIRST"}, clear=True):
+            self.assertEqual(coli.env_for_engine(a, "glm53")["CUDA_DEVICE_ORDER"], "FASTEST_FIRST")
+
+
 class Dsv4CudaDetectTest(unittest.TestCase):
     """dsv4_cuda_available: the Windows check is a DLL next to the engine, but
     Linux links the tier straight into the binary (nvcc, -lcudart), so the DLL
     probe there rejected every valid `make deepseek-v4 CUDA=1` build (#1219)."""
 
     def _detect(self, platform, ldd_stdout=None, dll=False, engine_exists=True,
-                ldd_error=None):
+                ldd_error=None, dll_name="coli_cuda_dsv4.dll"):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         eng = Path(tmp.name) / "deepseek"
         if engine_exists:
             eng.write_bytes(b"")
         if dll:
-            (Path(tmp.name) / "coli_cuda_dsv4.dll").write_bytes(b"")
+            (Path(tmp.name) / dll_name).write_bytes(b"")
         fake_run = mock.Mock(return_value=types.SimpleNamespace(stdout=ldd_stdout or ""),
                              side_effect=ldd_error)
         with mock.patch.object(sys, "platform", platform), \
@@ -322,9 +415,10 @@ class Dsv4CudaDetectTest(unittest.TestCase):
         out = "\tlibcudart.so.12 => /opt/cuda/lib64/libcudart.so.12 (0x00007f)\n"
         self.assertTrue(self._detect("linux", ldd_stdout=out))
 
-    def test_linux_hip_link_is_not_dsv4_cuda(self):
+    def test_linux_hip_link_is_dsv4_cuda(self):
+        # The native V4 tier is a HIP build too (libamdhip64).
         out = "\tlibamdhip64.so.6 => /opt/rocm/lib/libamdhip64.so.6 (0x00007f)\n"
-        self.assertFalse(self._detect("linux", ldd_stdout=out))
+        self.assertTrue(self._detect("linux", ldd_stdout=out))
 
     def test_linux_cpu_build_rejected(self):
         out = "\tlibc.so.6 => /usr/lib/libc.so.6 (0x00007f)\n"
@@ -350,6 +444,16 @@ class Dsv4CudaDetectTest(unittest.TestCase):
     def test_win32_dll_detected(self):
         self.assertTrue(self._detect("win32", dll=True))
 
+    def test_win32_deepgemm_dll_alone_detected(self):
+        # backend_loader_dsv4.c tries coli_cuda_dsv4_dg.dll first and
+        # coli_cuda_dsv4.dll second, and `coli doctor` accepts either. --gpu
+        # refused an install that had only the DeepGEMM build next to it.
+        self.assertTrue(self._detect("win32", dll=True,
+                                     dll_name="coli_cuda_dsv4_dg.dll"))
+
+    def test_win32_unrelated_dll_rejected(self):
+        self.assertFalse(self._detect("win32", dll=True, dll_name="coli_cuda.dll"))
+
     def test_win32_missing_dll_rejected(self):
         self.assertFalse(self._detect("win32", dll=False))
 
@@ -365,6 +469,21 @@ class Dsv4CudaDetectTest(unittest.TestCase):
             hint = coli.dsv4_cuda_build_hint()
             self.assertIn("only on Linux and Windows", hint)
             self.assertNotIn("CUDA=1", hint)
+
+
+
+class DefaultOmpTeamTest(unittest.TestCase):
+    """The launcher's OMP_NUM_THREADS is a default the engine may still lower (omp_tune.h's team
+    probe), and says so; a user's is left alone and unmarked."""
+
+    def test_the_default_is_marked_and_a_users_team_is_not(self):
+        import resource_plan
+        env = {}
+        resource_plan.default_omp_team(env, 24)
+        self.assertEqual(env, {"OMP_NUM_THREADS": "24", "COLI_OMP_TEAM_AUTO": "1"})
+        env = {"OMP_NUM_THREADS": "8"}
+        resource_plan.default_omp_team(env, 24)
+        self.assertEqual(env, {"OMP_NUM_THREADS": "8"})
 
 
 if __name__ == "__main__":
@@ -403,3 +522,30 @@ class ClusterWorkerCapTest(unittest.TestCase):
 
     def test_explicit_cap_is_passed_through(self):
         self.assertEqual(self._worker_argv(24)[1], "24")
+
+    def test_glm53_serve_env_carries_cluster_workers(self):
+        """`coli serve --cluster-workers` on a glm53 model must reach the
+        engine: env_for_engine, not env_for, builds glm53's environment."""
+        a = args(cluster_workers="10.0.0.2:9100,10.0.0.3:9100", cluster_coordinator=None)
+        with mock.patch.dict(os.environ, {}, clear=True):
+            env = coli.env_for_engine(a, "glm53")
+        self.assertEqual(env["CLUSTER_WORKERS"], "10.0.0.2:9100,10.0.0.3:9100")
+
+    def test_glm53_worker_gets_its_own_argv(self):
+        """glm53 reads every bare number as the cache/layer cap, so the
+        colibri.c `cap ebits dbits` triple would leave dbits as the cap; it
+        gets the cap and --model instead, and the family check lets it in."""
+        with tempfile.TemporaryDirectory() as model:
+            Path(model, "config.json").write_text(
+                json.dumps({"model_type": "glm5_next"}), encoding="utf-8")
+            captured = {}
+            a = args(model=model, cap=24, ebits=8, dbits=8, port=9100, layers="0-1",
+                     coordinator=None, advertise_host=None, node_id=None)
+            with mock.patch.object(coli, "require_model"), \
+                 mock.patch.object(coli, "engine_for", return_value="/tmp/glm53"), \
+                 mock.patch.object(coli.subprocess, "call",
+                                   lambda cmd, env=None, **kw: captured.update(cmd=cmd, env=env) or 0):
+                coli.cmd_cluster_worker(a)
+        self.assertEqual(captured["cmd"], ["/tmp/glm53", "24", "--model", os.path.abspath(model)])
+        self.assertEqual(captured["env"]["EXPERT_WORKER"], "1")
+        self.assertEqual(captured["env"]["CLUSTER_WORKER_PORT"], "9100")

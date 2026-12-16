@@ -144,8 +144,8 @@ def tools_from_openai_format(tools):
         function["name"] = _tool_name_for_encoding(function)
         namespace = function.pop("namespace", None)
         if isinstance(namespace, dict) and namespace.get("description"):
-            function["description"] = (
-                namespace["description"] + "\n" + (function.get("description") or ""))
+            function["description"] = "{}\n{}".format(
+                namespace["description"], function.get("description") or "")
         functions.append(function)
     return functions
 
@@ -335,7 +335,9 @@ def parse_completion_text(text):
                          "-- treating as plain content\n")
         sys.stderr.flush()
         return text, []
+    # The strict reference separates namespace from name. OpenAI routes by its
+    # function.name, so restore the qualified wire name rather than dropping it.
     shaped = [{"id": "call_" + uuid.uuid4().hex[:24], "type": "function",
-               "function": {"name": c["name"], "arguments": c["arguments"]}}
+               "function": {"name": _tool_name_for_encoding(c), "arguments": c["arguments"]}}
               for c in calls]
     return text[:cut], shaped

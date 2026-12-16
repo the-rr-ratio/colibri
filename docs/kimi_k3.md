@@ -14,6 +14,70 @@ make kimi_k3
 `model-*-of-000096.safetensors`) or a repacked container (below). Text-only:
 the vision tower (shards 95–96) is never read.
 
+## Kimi K3.1 Pro
+
+[Kimi K3.1 Pro](https://huggingface.co/moonshotai/Kimi-K3.1-Pro) runs on this
+engine as it ships: the same 96 shards as K3 (1,561 GB, of which the MXFP4
+routed experts are 1,446.5 GB), read straight from the HF snapshot
+(`coli pull kimi-k3.1-pro`). Every K3 tensor is there under its name, dtype and
+shape; the 120 tensors more are the indexer of DeepSeek Sparse Attention on the
+24 gated MLA layers (`self_attn.indexer.{wq_b, wk, k_norm.weight, k_norm.bias,
+weights_proj}`, BF16, 0.36 GB in all). `config.json` says `kimi_k31` and
+carries `text_config.dsa_config` (32 heads of 128, top 2048, no rotary part).
+
+- **Gated DSA.** Each position keeps a key `k = LayerNorm(W_k x)`; a token's
+  queries `q_h = W_qb qa` (the q_lora latent after its RMSNorm) and weights
+  `w = W_p x` score every position of its context as
+  `sum_h w_h ReLU(q_h . k / sqrt(128)) / sqrt(32)`, and it attends to the
+  2048 best (a tie: the earlier position) instead of all of them. Up to 2048
+  positions it keeps every one: its attention is K3's, bit for bit.
+  `KIMI_DSA_INDEXER=0` keeps the attention dense past 2048, for a comparison.
+- **Chat.** Its `encoding_k3.py` is K3's code (only its comments and layout
+  differ) and its `tiktoken.model` K3's file, so the chat, the tools and the
+  tokenizer are K3's. A request that thinks may name `reasoning_effort`: low,
+  high and max are the model's (OpenAI's medium is high here, xhigh max).
+- **Validation.** Moonshot ships no modeling code for K3.1. `tools/k3_ref.py`
+  implements the indexer from the definition, apart from the C engine;
+  `make kimi-k3-tiny-check` builds `kimi_k31_tiny` (K3's tiny weights plus an
+  indexer with a top 4) and checks every layer against it past index_topk, the
+  dense bits within it, chunked prefill, two conversations decoded at once,
+  photos and the parked conversation. The indexer's names, dtypes and shapes
+  were read from the real checkpoint's shard headers; the whole model has not
+  run here yet (no host of ours holds 1.6 TB).
+- **On the GPU.** The Vulkan chain runs K3.1's layers as K3's, the indexer
+  included: each DSA layer keeps its index keys on the device (whole, also when
+  the latent cache is split between the device and the host), and past 2048
+  positions a row's selection (`vkc_dsa_select`, the CPU's order) is the list
+  its attention core reads. `make` `kimi-chain` in `tests/vulkan_engines.sh`
+  checks the chain's tokens against the CPU's on the tiny K3.1, whole, partial,
+  in small chunks, quantized and split. With `K3_CUDA=1` the CUDA chain does
+  the same (`kimi_k3_cuchain.h`, below).
+
+## CUDA (`make CUDA=1 kimi_k3`, `K3_CUDA=1`)
+
+The routed experts run in the CUDA expert tier (`cu_tier.h`) and the dense
+matrices on the same card (`cu_dense.h`). The first layers run there as one
+chain (`kimi_k3_cuchain.h`), the Vulkan chain's layout on the CUDA chain's ops:
+GLM-5.3's KDA (K3's form) and MLA pieces, GLM-5.2's indexer selection for
+K3.1's DSA layers, and K3's residual mix and SiTU-GLU (`cuda_k3c.cuh`). Per
+sparse layer the host gets the router logits and the latent rows, runs the
+routed experts and sends their sum back; after the chain's last layer each
+row's AttnRes state comes back and the CPU runs the rest and the head. The
+layers on the card are the first ones the dense budget holds (every dense
+matrix where they fit with the chain's own bytes), or `COLI_CUDA_CHAIN_LAYERS`
+of them; `COLI_CUDA_CHAIN=0` keeps the CPU's layers.
+
+A prompt chunk's matrices go through the tensor cores (TF32 or f16 inputs,
+about 1e-3 relative, as every CUDA chain's); `COLI_CUDA_TC_GEMM=0` keeps them on
+the exact kernel. `make CUDA=1 kimi-k3-cuda-chain-check` checks, on the tiny K3
+and K3.1, every trunk (f32, int8, int4) and placement (every layer, chunks of 3
+rows, a token at a time, the first 3 layers, the first one) against the CPU's
+tokens with the exact kernel, the first token with the tensor cores, then K3.1's
+test and K3's vendor oracle with the chain on; `make CUDA=1 cuda-k3c-check` the
+two ops against `kimi_k3.c`'s arithmetic. The chain declines for the validation
+dumps, several conversations at once (`KV_SLOTS`) and a GGUF's blocks, which the
+Vulkan chain runs.
+
 ## Architecture notes
 
 K3 is not a DeepSeek-shaped model; four pieces are new relative to everything
@@ -81,6 +145,19 @@ setting with a `K3_LOGITS` A/B first). Note that K3's router was trained with Qu
 flat expert usage), so LRU hit rates are structurally lower than on models
 with skewed routing — expect the expert tier to be bandwidth-bound.
 
+A layer's 896 experts live in one shard, so one drive reads all the misses of
+a layer, and `K3_DIRS` cannot spread them. `COLI_MODEL_MIRROR` lists copies of
+the shards on other drives ([multidisk.md](multidisk.md)). The O_DIRECT misses
+of each batch then go round-robin over the drives, in proportion to
+`COLI_DISK_WEIGHTS` or to the startup probe. The cursor continues from batch to
+batch, so the extra read of a batch does not always go to the same drive.
+Buffered reads (`K3_DIRECT=0`) and reads outside a batch (the pins from the
+history, the tier's warm start) keep one fixed drive per expert, so a WILLNEED
+hint and the page cache see one copy. A copy that lacks a shard leaves that
+shard's experts on the primary. The policy is in `c/mirror_policy.h`, and the
+summary at the end of a run prints the reads of each drive
+(`[K3 MIRROR] reads:`).
+
 ## Repacked container (`tools/k3_repack.py`)
 
 ```
@@ -120,8 +197,8 @@ monitors may still show the touched mapping (about 33.8 GB for the full model)
 in RSS; it is clean file-backed memory, not private heap, so use `/proc` smaps
 accounting to distinguish file-backed RSS from private anonymous memory. The
 option has no fallback: tensors that need load-time conversion, non-F32 scale
-sidecars, and enabled Vulkan/CUDA backends are refused. A Vulkan build therefore
-requires `K3_VK=0 K3_MMAP=1` explicitly.
+sidecars, and enabled Vulkan/CUDA backends are refused: `K3_MMAP=1` runs with
+`COLI_VULKAN` unset (or `K3_VK=0`) and `K3_CUDA` off.
 
 Sizes: source 1.56 TB → ≈1.50 TB (`--bits 8`) / ≈1.48 TB (`--bits 4`). The
 experts (93 % of bytes) are already at 4.25 bits/weight and cannot shrink
@@ -171,9 +248,10 @@ Judge quantization choices on real-text logits, not synthetic-vector norms.
 | `K3_HEAD_BITS` | 8 | load-time bits for lm_head |
 | `K3_MMAP` | 0 | map fully prepared U8/F32 weights read-only (experimental, CPU-only, no conversion fallback) |
 | `K3_EXPERT_GB` | 8 | routed-expert LRU budget |
-| `K3_VK` | 1 | Vulkan tier when built with `make VK=1 kimi_k3` (0 = pure CPU) |
-| `K3_VK_GB` | driver budget | VRAM cap for the Vulkan tier |
-| `K3_VK_UP` | 8 | routed-expert uploads per step (fill-once tier) |
+| `COLI_VULKAN` | 0 | `make VK=1 kimi_k3`: routed experts on the shared Vulkan expert tier, shared experts where `COLI_VK_DENSE` puts the dense matrices (see [Vulkan](#vulkan-make-vk1-kimi_k3)) |
+| `K3_VK` | unset | old switch, an alias: 1 = `COLI_VULKAN=1`, 0 = never open the device |
+| `K3_VK_GB` | unset | old switch, read as `COLI_VK_TIER_GB` when that is unset |
+| `K3_VK_UP` | unset | old switch, a number read as `COLI_VK_TIER_RATE` when that is unset; `auto` does nothing |
 | `K3_DIRECT` | 1 | O_DIRECT expert reads (0 = buffered + WILLNEED) |
 | `K3_IDOT` | 1 | int8-activation expert matmuls (0 = exact-float kernel) |
 | `K3_PIPE` | 1 | overlap expert loads with compute (loader threads) |
@@ -182,10 +260,13 @@ Judge quantization choices on real-text logits, not synthetic-vector norms.
 | `K3_CHUNK` | 32 | prefill chunk size (1 = token-at-a-time; forced 1 under `K3_TRACE`) |
 | `K3_THINK` | 1 | chat mode: open the structural think channel (0 = response-only) |
 | `K3_DIRS` | — | extra shard directories (multi-drive split, no duplication) |
+| `COLI_MODEL_MIRROR` | unset | copies of the shards on other drives, separated by `;` or `,`: each batch of expert misses reads from all drives ([Streaming design](#streaming-design)) |
+| `COLI_DISK_WEIGHTS` | probe | one positive weight per drive, the primary first (`1,1,1` for three equal drives) |
 | `K3_MAXT` | prompt+ngen | context capacity |
 | `K3_LAYERS` | all | truncate the stack (validation) |
 | `K3_TRACE` | — | dump f32 hidden state after every layer (validation) |
 | `K3_X0` | — | inject input rows, bypass embedding (validation) |
+| `KIMI_DSA_INDEXER` | on | `0`: K3.1's DSA layers attend densely past index_topk (a comparison, not the model) |
 | `COLI_TEMP` | 0 | 0 = greedy, else softmax temperature |
 
 ## Chunked prefill
@@ -243,37 +324,86 @@ is returned as `reasoning_content`, response text as `content`, and
 honoured between generated tokens. Long prefill also polls `CANCEL` between
 layers and drops the unpublished partial state before serving another request.
 
-## Vulkan tier (`make VK=1 kimi_k3`)
+Long agent sessions can opt into recurrent-state checkpoints (`COLI_K3_CKPT=N`
+slots in RAM, or parked on disk with `COLI_K3_CKPT_DIR`): an edited or follow-up
+prompt restores the deepest surviving checkpoint and re-prefills only the tail,
+instead of replaying the whole conversation through the SSM layers.
 
-The shared Vulkan backend (`backend_vulkan.c`) gained an **fmt=7 MXFP4**
-decode path for K3's expert format — e2m1 nibbles with the ue8m0 exponents
-expanded to f32 per-32-group scales at upload, so the QAT bytes are uploaded
-exactly as stored and never re-encoded (kernel vs `matmul_mxfp4`: rel_l2
-2.2e-07 on an RX 9070/RADV, 2.6e-07 on llvmpipe;
-`tests/test_vk_mxfp4.c`). The engine keeps two residency classes on the
-card, both with transparent CPU fallback and identical output:
+Those checkpoints keep the recurrent state only: their rows must still be in the slot. The prefix
+store (`prefix_store.h`, on unless `COLI_PREFIX_STORE=0` or `COLI_KV_PREFIX=0`) keeps every prompt
+read with its rows: the MLA layers' latent and rope rows and indexer keys in blocks of 256 tokens
+named by their tokens, shared by every prompt that starts with them, and checkpoints of the KDA
+layers' states and convolution windows (about 434 MB each on the released checkpoint) where a
+prompt's messages start (the token after a `<|end_of_msg|>`) and where a turn ends. A new
+conversation on the same system prompt, or a conversation back after another took the slot or on
+another slot, reads only what follows the deepest place it starts with. The budget
+(`COLI_PREFIX_STORE_MB`, a quarter of the free RAM up to 4 GiB) and a floor of free RAM decide how
+many checkpoints stay. `tests/test_kimi_k3_prefix_store.py` (in `make kimi-k3-tiny-check`, K3 and
+K3.1) holds every request that took the store to a fresh engine reading the same prompt with the
+store off, each step's top five logits to the last digit; `K3_PS_BACKEND=vulkan` the same on the
+dense chain. The released checkpoint has not run it: it does not fit the machines here.
 
-- **shared experts**, uploaded once at init (int4/int8, the existing
-  fmt-1/4 shaders): they run every token and are the largest always-on
-  dense slice that fits VRAM (7.5 GB for all 92 MoE layers at int4);
-- a **fill-once routed-expert tier** in fmt=7: experts enter from
-  freshly-read RAM slots (`K3_VK_UP` per step) until the VRAM budget
-  (`K3_VK_GB`) is reached. At decode, tier-resident experts skip **both**
-  the 17.5 MB disk read and the CPU matmuls (one paired w1/w3 submit,
-  SiTU-GLU on CPU, w2 down). Chunked prefill stays on the CPU-batched path
-  and still warms the tier.
+## Vulkan (`make VK=1 kimi_k3`)
+
+Run with `COLI_VULKAN=1`, a `VK=1` build puts the routed experts on the shared Vulkan
+expert tier ([vulkan.md](vulkan.md#the-routed-expert-tier-vk_tierc)): the shards'
+MXFP4 bytes as they sit in RAM (e2m1 nibbles, the ue8m0 group exponents widened to
+the f32 scales the shader reads, never re-encoded; the fmt 7 kernel against
+`matmul_mxfp4`: rel_l2 2.2e-07 on an RX 9070/RADV, 2.6e-07 on llvmpipe,
+`tests/test_vk_mxfp4.c`), gate, SiTU-GLU and down on the device, in the latent
+space (the tier's hidden is the latent, 3584, its intermediate `moe_inter`, 3072).
+
+- **What is resident adapts.** At startup the tier fills its budget from the expert
+  history (`<snap>/.coli_usage`, the hottest first, read in parallel); after that
+  every expert the CPU computes is a candidate, and a hotter one displaces the
+  coldest resident. The engine's own tier before this one filled once and never
+  let go.
+- **The device and the CPU work at once, prefill included.** Each MoE step sends
+  the (position, rank) pairs whose expert is resident to the device as one batch;
+  the CPU reads and computes the other experts of the chunk's union and the shared
+  experts meanwhile. An expert the device took entirely is not read from disk.
+- **The sum keeps the CPU run's order.** Every pair joins its position in the
+  union's disk-offset order, the order a CPU-only run adds them, the device's rows
+  and the CPU's alike: which experts were resident never changes the order, and an
+  expert computed on the CPU keeps the CPU run's bits.
+- **The shared experts** go to the device where `COLI_VK_DENSE` puts the dense
+  matrices (int8, int4-g64 or f32, as `K3_BITS` made them; one row at a time, so
+  decode): on a discrete GPU the device, on an integrated GPU or Lavapipe the CPU
+  while the tier runs. KDA, MLA, the latent projections, the router and the head stay
+  on the CPU. With `COLI_VK_TIER=0` the shared experts alone go to the device.
+
+The device computes with f32 activations: its experts match `K3_IDOT=0`, the
+configuration of the vendor oracle, while the CPU's default kernel rounds
+activations to int8 per 32. With `K3_IDOT=0` a run with the tier gives the CPU's
+tokens on the tiny fixture and passes Moonshot's oracle, the eviction and warm-start
+cases included (`tests/vulkan_engines.sh kimi`). A build with both backends runs on
+Vulkan when CUDA was asked for (`K3_CUDA=1`, which `coli` sets for `COLI_CUDA=1`) and
+neither `COLI_VULKAN` nor `K3_VK` was set: the CUDA path uploads every routed expert's
+weights at every call (an MXFP4 expert of 7168 x 2048, 2.46 ms on an RTX PRO 4000, against
+72 us for the tier's resident ones) and keeps the dense matrices on the CPU. With
+`COLI_VULKAN=0` and `K3_CUDA=1`, CUDA wins and the Vulkan tier stays off. Each run and serve turn ends with
+`[VK] kimi_k3: N matmuls on the GPU` and the tier's `[VK] tier kimi_k3` line.
+
+The old switches still work, read as the shared tier's (an explicit shared one
+wins): `K3_VK=1` opens the device as `COLI_VULKAN=1` does and `K3_VK=0` keeps it
+closed, `K3_VK_GB` is the tier's budget (`COLI_VK_TIER_GB`), a numeric `K3_VK_UP`
+its promotions per token (`COLI_VK_TIER_RATE`); `K3_VK_UP=auto` and
+`K3_VK_FILL_FRAC` do nothing, since the shared tier uploads on a thread of its own
+and never holds a step. One default changed: a `VK=1` build used to open the device
+without being asked (`K3_VK` defaulted to 1); it now waits for `COLI_VULKAN=1` or
+`K3_VK=1`, like every engine, and without either it is the CPU build's bytes.
 
 K3's Quantile-Balancing-flat routing caps what any cache tier can do — the
-tier's value scales with how long the server lives (fill-once) and with the
-measured short-term reuse (temporal locality), not with marginal expert
-heat. `K3_VK=0` disables the tier at runtime.
+tier's value scales with how long the server lives and with the measured
+short-term reuse (temporal locality), not with marginal expert heat.
 
 ## Current limitations
 
 - Decode is single-token (no speculative decoding — K3 has no MTP head).
 - Tool declarations/calls and image content are not exposed through the shared
   gateway yet; unsupported requests fail explicitly.
-- CPU + optional Vulkan tier (no CUDA/Metal).
+- CPU, Vulkan (the shared expert tier and the dense chain) and CUDA (the expert
+  tier, the dense matrices and the chain's first layers); no Metal.
 - The protocol, tokenizer, gateway, TUI, and Web client paths are locally
   testable without the 1.5 TB checkpoint. A release claim still requires one
   full-model multi-turn TUI/Web run on a host that owns the complete snapshot.

@@ -7,6 +7,7 @@ import argparse
 import json
 import os
 import re
+import time
 import subprocess
 import sys
 import tempfile
@@ -109,6 +110,22 @@ def check_prefix_is_rejected(
     print("PASS target greedy: truncated prefix rejected")
 
 
+def check_gpu_required(binary: Path, model: Path) -> None:
+    """DSV4_CUDA_REQUIRE=1: a GPU tier that does not start is an error, not a CPU run. With
+    DSV4_CUDA=0 it never starts, on every build, so this needs no GPU."""
+    env = {k: v for k, v in os.environ.items() if not k.upper().startswith("DSV4_CUDA")}
+    command = [binary.as_posix(), model.as_posix(), "<t001><t002>", "--raw-prompt",
+               "--max-tokens", "1"]
+    result = subprocess.run(command, text=True, encoding="utf-8", errors="replace",
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=180,
+                            env=dict(env, DSV4_CUDA="0", DSV4_CUDA_REQUIRE="1"))
+    if result.returncode == 0 or "DSV4_CUDA_REQUIRE=1" not in result.stderr:
+        raise AssertionError("DSV4_CUDA_REQUIRE=1 with DSV4_CUDA=0 did not fail\n"
+                             f"stderr:\n{result.stderr}")
+    run("DSV4_CUDA_REQUIRE=0", command, env=dict(env, DSV4_CUDA="0", DSV4_CUDA_REQUIRE="0"))
+    print("PASS DSV4_CUDA_REQUIRE: no GPU tier fails the open")
+
+
 def token_prompt(ids: list[int]) -> str:
     return "".join(f"<t{token:03d}>" for token in ids)
 
@@ -205,9 +222,38 @@ def check_serve(binary: Path, model: Path, case: dict[str, object]) -> None:
                 )
             if stats["prompt_tokens"] != len(case["prompt_ids"]):
                 raise AssertionError(f"serve round {ordinal}: bad prompt stats {stats}")
+            # #1491: the PROF line carries the phases beyond the expert store.
+            # Before, attention_s / lm_head_s / forwards were literal zeros and a
+            # warm turn read as 98% "other" in /profile.
+            # PROF follows DONE on the engine's stdout; generate() returns at
+            # DONE, so give the reader thread a moment to parse the next line.
+            deadline = time.time() + 5.0
+            while len(engine.profile) <= ordinal and time.time() < deadline:
+                time.sleep(0.02)
+            if len(engine.profile) <= ordinal:
+                raise AssertionError(f"serve round {ordinal}: no PROF line")
+            prof = engine.profile[-1]
+            if prof["completion_tokens"] != stats["completion_tokens"]:
+                raise AssertionError(f"serve round {ordinal}: PROF/DONE disagree: {prof} {stats}")
+            if prof["forwards"] < prof["completion_tokens"]:
+                raise AssertionError(f"serve round {ordinal}: forwards {prof['forwards']} below "
+                                     f"the {prof['completion_tokens']} tokens generated")
+            # the tiny head is microseconds and prints as 0.000; the blocks are not
+            if prof["attention_s"] <= 0.0 or prof["lm_head_s"] < 0.0:
+                raise AssertionError(f"serve round {ordinal}: block/head phases not timed: {prof}")
+            # #1852: the expert wait is the compute thread's own time, measured
+            # apart from attention_s (it used to be a literal 0 folded into it)
+            if prof["expert_wait_s"] < 0.0:
+                raise AssertionError(f"serve round {ordinal}: negative expert wait: {prof}")
+            # disk seconds are summed across loader lanes and may exceed the wall
+            # on their own; the compute thread's phases must not
+            accounted = (prof["expert_wait_s"] + prof["expert_matmul_s"] +
+                         prof["attention_s"] + prof["lm_head_s"])
+            if accounted > prof["wall_s"] * 1.05 + 0.05:
+                raise AssertionError(f"serve round {ordinal}: phases exceed wall: {prof}")
     finally:
         engine.close()
-    print("PASS target serve: persistent SUBMIT/DATA/DONE protocol is token-exact")
+    print("PASS target serve: persistent SUBMIT/DATA/DONE protocol is token-exact, PROF phases filled")
 
 
 def check_cli_uses_engine_context(binary: Path, model: Path, temporary: Path) -> None:
@@ -349,6 +395,7 @@ def main() -> int:
         check_mtp_draft(binary, fixture, cases["short"], temporary, gpu=False)
         check_mtp_draft(binary, fixture, cases["short"], temporary, gpu=True)
         check_serve(binary, fixture, cases["short"])
+        check_gpu_required(binary, fixture)
 
     print("PASS tiny DeepSeek V4 target oracle: all checks completed")
     return 0

@@ -17,8 +17,9 @@ cache is empty again.  Keeping the two modes explicit prevents those different
 states from being compared as if they were the same benchmark.
 
 Before either campaign, the page cache is evicted when possible (macOS:
-``purge``; Linux: ``posix_fadvise(DONTNEED)`` over the model shards).  iobench
-runs immediately after eviction, before model loading can re-warm the files.
+``purge``; Linux: ``posix_fadvise(DONTNEED)`` over the model shards).  With
+``--shard PATH``, iobench runs immediately after eviction, before model loading
+can re-warm the files; ``--iobench`` alone only selects its executable.
 
 Usage:
   python tools/datapoint.py --snap models/olmoe_merged
@@ -29,6 +30,7 @@ Usage:
 """
 
 import argparse
+import math
 import os
 import platform
 import re
@@ -52,7 +54,7 @@ QWEN38_SPEED_RE = re.compile(
     re.IGNORECASE,
 )
 RAM_RE = re.compile(r"(?:projected=|dense=resident\(|available=)([\d.]+)G[iI]?B", re.IGNORECASE)
-IOBENCH_RE = re.compile(r"-> ([\d.]+) GB/s")
+IOBENCH_RE = re.compile(r"^(O_DIRECT|buffered)\b[^\n]*-> ([\d.]+) GB/s", re.MULTILINE)
 
 HERE = Path(__file__).resolve().parent
 C_ROOT = HERE.parent
@@ -287,6 +289,9 @@ def _measure_persistent_request(engine, prompt, max_new):
     stats = engine.generate(prompt, max_new, 0.0, 1.0, on_text, cache_slot=0)
     wall = time.monotonic() - start
     tok_count = int(stats["completion_tokens"])
+    if tok_count == 0:
+        print("[datapoint] the request ended on its first token (0 tokens): no decode speed for it; "
+              "a template the checkpoint was not trained on does this (#3174)", file=sys.stderr)
     tok_s = float(stats["tokens_per_second"])
     # The engine's own decode rate is authoritative.  This reconstructed
     # duration is useful for a compact table and avoids conflating prefill with
@@ -356,6 +361,12 @@ def run_persistent_engine(engine, snap, prompt, max_new, warmup_runs, warm_runs,
         physical_cores = physical_core_count()
     env = _persistent_environment(family, max_new, memory_gb, physical_cores)
     runtime.ARCH = family.id
+    # The checkpoint's own template, as `coli serve` takes it (#3174): with ARCH alone a
+    # Qwen3-Coder snapshot got the qwen36 family's pre-closed <think> block, which its
+    # template has no notion of, and ended most turns on the first token (#2590 for tune).
+    detect = getattr(runtime, "detect_chat_flavor", None)
+    if detect is not None:
+        runtime.CHAT_FLAVOR = detect(family.id, snap)
     rendered = _render_prompt(runtime, prompt)
     rendered_rotating = [_render_prompt(runtime, item)
                          for item in rotating_prompts]
@@ -439,8 +450,8 @@ def run_fresh_engine(engine, snap, prompt, max_new, runs, cap, bits, memory_gb=N
             mem_str = str(int(memory_gb)) if memory_gb is not None else "32"
             cmd = [engine, snap, prompt, "--max-tokens", str(max_new), "--memory-gb", mem_str]
             stdin_input = None
-        elif engine_name in ("qwen38", "qwen38.exe"):
-            # Qwen3.8's direct CLI takes a prompt filename at argv[3]; stdin is
+        elif engine_name in ("qwen36", "qwen36.exe", "qwen38", "qwen38.exe"):
+            # Qwen3.6 and Qwen3.8 read a prompt filename at argv[3]; stdin is
             # reserved for its persistent SERVE protocol.  Close the temporary
             # file before launch so this path also works on Windows.
             handle = tempfile.NamedTemporaryFile(
@@ -458,8 +469,11 @@ def run_fresh_engine(engine, snap, prompt, max_new, runs, cap, bits, memory_gb=N
             stdin_input = prompt + "\n"
 
         try:
+            # The engines read and write UTF-8. Text mode in the locale's code
+            # page could not encode a non-ASCII prompt on cp949/cp932 or the C
+            # locale, and died decoding lines like "[prefill] layer 1/78 · ...".
             proc = subprocess.run(cmd, input=stdin_input, capture_output=True,
-                                  text=True, env=env)
+                                  encoding="utf-8", errors="replace", env=env)
         finally:
             if prompt_path:
                 try:
@@ -477,9 +491,9 @@ def run_fresh_engine(engine, snap, prompt, max_new, runs, cap, bits, memory_gb=N
         m = LOAD_RE.search(output)
         if m:
             load_s, rss = float(m.group(1)), float(m.group(2))
-            speed = QWEN38_SPEED_RE.search(output) if engine_name in ("qwen38", "qwen38.exe") else None
-            if engine_name in ("qwen38", "qwen38.exe") and not speed:
-                sys.exit(f"could not parse Qwen3.8 generation count/speed:\n{output[-400:]}")
+            speed = QWEN38_SPEED_RE.search(output) if engine_name in ("qwen36", "qwen36.exe", "qwen38", "qwen38.exe") else None
+            if engine_name in ("qwen36", "qwen36.exe", "qwen38", "qwen38.exe") and not speed:
+                sys.exit(f"could not parse Qwen generation count/speed:\n{output[-400:]}")
             gen_s = float(speed.group(1)) if speed else wall - load_s
             tok_count = int(speed.group(2)) if speed else max_new
         else:
@@ -507,10 +521,25 @@ def run_fresh_engine(engine, snap, prompt, max_new, runs, cap, bits, memory_gb=N
 
 
 def run_iobench(iobench, shard, mode):
-    proc = subprocess.run([iobench, shard, "19", "64", "8", str(mode)],
-                          capture_output=True, text=True)
+    try:
+        proc = subprocess.run([iobench, shard, "19", "64", "8", str(mode)],
+                              capture_output=True, text=True)
+    except OSError as error:
+        print(f"[datapoint] could not start iobench ({error}); disk result omitted",
+              file=sys.stderr)
+        return None
+    if proc.returncode:
+        print(f"[datapoint] iobench exited {proc.returncode}; disk result omitted",
+              file=sys.stderr)
+        return None
     m = IOBENCH_RE.search(proc.stdout)
-    return float(m.group(1)) if m else None
+    expected = "O_DIRECT" if mode else "buffered"
+    if not m or m.group(1) != expected:
+        actual = m.group(1) if m else "no parseable result"
+        print(f"[datapoint] iobench requested {expected} but got {actual}; "
+              "disk result omitted", file=sys.stderr)
+        return None
+    return float(m.group(2))
 
 
 def build_parser():
@@ -521,8 +550,8 @@ def build_parser():
     ap.add_argument("--engine", default=None,
                     help="engine binary (default: select from model config.json)")
     ap.add_argument("--snap", required=True, help="model snapshot directory")
-    ap.add_argument("--iobench", default="./iobench", help="iobench binary")
-    ap.add_argument("--shard", default=None, help="shard file for iobench")
+    ap.add_argument("--iobench", default="./iobench", help="iobench binary (used only with --shard)")
+    ap.add_argument("--shard", default=None, help="shard file to benchmark; enables iobench disk results")
     ap.add_argument("--prompt", default="Continue this story: The lighthouse keeper climbed the stairs and saw something impossible in the fog. ",
                     help="prompt used for cold and warm-identical requests")
     ap.add_argument("--rotate-prompt", action="append", dest="rotating_prompts",
@@ -715,8 +744,8 @@ def main(argv=None):
         ap.error("--warmup-runs cannot be negative")
     if args.warm_runs < 1:
         ap.error("--warm-runs must be positive")
-    if args.memory_gb is not None and args.memory_gb <= 0:
-        ap.error("--memory-gb must be positive")
+    if args.memory_gb is not None and (not math.isfinite(args.memory_gb) or args.memory_gb <= 0):
+        ap.error("--memory-gb must be positive and finite")
     if args.mode == "persistent":
         if args.rotating_runs < 2:
             ap.error("--rotating-runs must be at least 2")

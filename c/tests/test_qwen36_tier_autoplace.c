@@ -56,6 +56,10 @@ static const char *write_uniform_heat(int nl, int ne) {
     return path;
 }
 
+/* qt_trunk_offer_fit's callback: what the placer asked, and the size it is given */
+static int fit_asked; static size_t fit_room, fit_gives;
+static size_t fit_cb(size_t room) { fit_asked++; fit_room = room; return fit_gives; }
+
 int main(void) {
     printf("qwen36 tier automatic placement\n");
 
@@ -84,6 +88,65 @@ int main(void) {
     check(qt_place_of("dnproj", 0) == 0, "the 2 MiB projection still fits and is placed");
     check(G.budget[0] == 64 * MiB - 2 * MiB, "budget shrinks only by what was placed");
     qt_shutdown();
+
+    /* ---- 2b. an offer whose size the engine can lower is asked for one that fits ---- */
+    printf(" 2b. auto, an offer that does not fit is asked for a smaller size\n");
+    fresh("", "0", 1, "0.0625");
+    qt_trunk_offer("lmhead", 0, 10 * MiB);
+    fit_asked = 0; fit_gives = 30 * MiB;
+    qt_trunk_offer_fit("chain", 0, 100 * MiB, fit_cb);     /* 100 MiB into the 54 the lm_head leaves */
+    check(start(8, 16, 4), "tier starts");
+    check(fit_asked == 1 && fit_room == 54 * MiB, "the engine is asked once, with the room the offers before it left");
+    check(qt_place_of("chain", 0) == 0, "the smaller size is placed");
+    check(G.budget[0] == 64 * MiB - 10 * MiB - 30 * MiB, "the budget shrinks by the size the engine gave");
+    qt_shutdown();
+    fresh("", "0", 1, "0.0625");
+    qt_trunk_offer("lmhead", 0, 10 * MiB);
+    fit_asked = 0; fit_gives = 0;                           /* nothing the engine has fits */
+    qt_trunk_offer_fit("chain", 0, 100 * MiB, fit_cb);
+    check(start(8, 16, 4), "tier starts");
+    check(fit_asked == 1 && qt_place_of("chain", 0) == QT_PLACE_CPU, "no size fits: not placed");
+    check(G.budget[0] == 64 * MiB - 10 * MiB, "and the experts keep that room");
+    qt_shutdown();
+    fresh("", "0", 1, "0.0625");
+    fit_asked = 0; fit_gives = 30 * MiB;
+    qt_trunk_offer_fit("chain", 0, 40 * MiB, fit_cb);      /* fits as offered */
+    check(start(8, 16, 4), "tier starts");
+    check(fit_asked == 0 && G.budget[0] == 64 * MiB - 40 * MiB, "an offer that fits is placed at its own size, unasked");
+    qt_shutdown();
+
+    /* ---- 2c. the trunk against the KV mirrors at their least (#3249) ---- */
+    printf(" 2c. auto allowance: the trunk takes the whole-context mirrors' room past their least\n");
+    {
+        const size_t saved_free = fake_free_bytes;
+        fake_free_bytes = (1ull << 30) + 100 * MiB;           /* 100 MiB past the 1 GiB headroom */
+        fresh("", "0", 1, "");                                /* the allowance from the free memory */
+        qt_reserve_mirror(60 * MiB, 10 * MiB);                /* the whole context's mirrors, a short chat's */
+        qt_trunk_offer("lmhead", 0, 10 * MiB);
+        for (int l = 0; l < 6; l++) qt_trunk_offer("dnproj", l, 10 * MiB);   /* 70 MiB of trunk, 40 MiB of allowance */
+        check(start(8, 16, 4), "tier starts");
+        int all = qt_place_of("lmhead", 0) == 0;
+        for (int l = 0; l < 6; l++) all &= qt_place_of("dnproj", l) == 0;
+        check(all, "every trunk matrix on the card: none left for the CPU to turn the chain off");
+        check(qt_mirror_room() == 30 * MiB, "the mirrors keep the 30 MiB the trunk leaves of their 60");
+        check(G.budget[0] == 0, "and the experts nothing");
+        qt_shutdown();
+        fresh("", "0", 1, "");
+        qt_reserve_mirror(60 * MiB, 10 * MiB);
+        qt_trunk_offer("lmhead", 0, 10 * MiB);
+        qt_trunk_offer("dnproj", 0, 20 * MiB);               /* 30 MiB: fits beside the whole context's mirrors */
+        check(start(8, 16, 4), "tier starts");
+        check(qt_mirror_room() == (size_t)-1 && G.budget[0] == 10 * MiB, "a trunk that fits takes nothing from the mirrors");
+        qt_shutdown();
+        fresh("", "0", 1, "0.0625");                          /* CUDA_EXPERT_GB as a number: the user's word */
+        qt_reserve_mirror(60 * MiB, 10 * MiB);
+        qt_trunk_offer("lmhead", 0, 100 * MiB);
+        check(start(8, 16, 4), "tier starts");
+        check(qt_place_of("lmhead", 0) == QT_PLACE_CPU && qt_mirror_room() == (size_t)-1, "a numeric allowance is kept as it is");
+        qt_shutdown();
+        qt_reserve_mirror(0, 0);
+        fake_free_bytes = saved_free;
+    }
 
     /* ---- 3. heat decides: hot marginal experts keep their VRAM ---- */
     printf(" 3. heat: hot marginal experts beat the trunk, cold ones do not\n");
@@ -118,6 +181,23 @@ int main(void) {
         check(start(NL, NE, 8), "tier starts");
         check(qt_place_of("dnproj", 0) == 0, "with p_marginal 0.17 the trunk item is worth more: placed");
         check(G.budget[0] == allowance - exp_bytes, "budget shrinks by the placed item");
+        qt_shutdown();
+
+        /* a size the engine lowered (2b) and the heat then refuses: the engine is told, with room 0, and the offer
+         * is what was asked again -- what it lowered for a size nobody placed would stay lowered otherwise */
+        fresh("", "0", 1, gb); setenv("HEAT_FILE", heat, 1);
+        fit_asked = 0; fit_gives = exp_bytes;
+        qt_trunk_offer_fit("chain", 0, 100 * exp_bytes, fit_cb);
+        check(start(NL, NE, 32), "tier starts");
+        check(qt_place_of("chain", 0) == QT_PLACE_CPU, "the fitted size displaces experts worth more: not placed");
+        check(fit_asked == 2 && fit_room == 0, "the engine is asked a second time, with no room: it takes the size back");
+        check(G_offer[0].bytes == 100 * exp_bytes && G.budget[0] == allowance, "the offer is what was asked, the budget untouched");
+        qt_shutdown();
+        fresh("", "0", 1, gb); setenv("HEAT_FILE", heat, 1);
+        fit_asked = 0; fit_gives = exp_bytes;
+        qt_trunk_offer_fit("chain", 0, 100 * exp_bytes, fit_cb);
+        check(start(NL, NE, 8), "tier starts");
+        check(qt_place_of("chain", 0) == 0 && fit_asked == 1, "the fitted size the heat accepts is placed, asked once");
         qt_shutdown();
 
         /* no heat, topk 32: uniform assumption p = 32/48 as well -- same answer as with the file */
@@ -182,6 +262,34 @@ int main(void) {
     fresh("", "0", 1, "0.0625");
     check(start(8, 16, 4), "tier starts");
     check(qt_place_of("lmhead", 0) == QT_PLACE_CPU && G.budget[0] == 64 * MiB, "no offers: nothing placed, full budget");
+    qt_shutdown();
+
+    /* ---- 8. auto, two devices: a layer's dnout follows its dnproj ---- */
+    printf(" 8. auto, dnout follows dnproj\n");
+    fresh("", "0,1", 2, "0.0625");
+    qt_trunk_offer("lmhead", 0, 10 * MiB);          /* dev0: 54 left */
+    qt_trunk_offer("dnproj", 0, 20 * MiB);          /* most room -> dev1: 44 left */
+    qt_trunk_offer("dnout", 0, 2 * MiB);            /* greedy would say dev0 (54 > 44) */
+    qt_trunk_offer("dnout", 1, 2 * MiB);            /* layer 1 has no dnproj on a card: greedy */
+    check(start(8, 16, 4), "tier starts on two fake devices");
+    check(qt_place_of("dnproj", 0) == 1, "the projection went to the device with the most room");
+    check(qt_place_of("dnout", 0) == 1, "its out_proj followed it, so the whole layer can run on one card");
+    check(qt_place_of("dnout", 1) == 0, "an out_proj without a placed in_proj is still placed by room");
+    check(G.budget[1] == 64 * MiB - 22 * MiB && G.budget[0] == 64 * MiB - 12 * MiB, "both budgets charge what landed on them");
+    qt_shutdown();
+
+    /* ---- 9. experts=all keeps every card for the experts despite a reservation ---- */
+    printf(" 9. experts=all\n");
+    fresh("lmhead=0,dnproj=0", "0,1", 2, "0.0625");
+    qt_trunk_offer("lmhead", 0, 10 * MiB);
+    check(start(8, 16, 4), "tier starts with device 0 reserved for the trunk");
+    check(G.ndev == 1 && G.dev[0] == 1, "without experts=all the reserved card hands its experts to the other (#1361)");
+    qt_shutdown();
+    fresh("lmhead=0,dnproj=0,experts=all", "0,1", 2, "0.0625");
+    qt_trunk_offer("lmhead", 0, 10 * MiB);
+    check(start(8, 16, 4), "tier starts with experts=all");
+    check(G.ndev == 2, "experts=all: both cards keep their experts, the reserved one included");
+    check(qt_place_of("experts", 0) == QT_PLACE_ALL, "experts=all parses to the all marker");
     qt_shutdown();
 
     if (fails) { printf("test_qwen36_tier_autoplace: %d failure(s)\n", fails); return 1; }

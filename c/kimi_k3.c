@@ -42,17 +42,31 @@
  *   K3_MMAP=0|1          map prepared U8 + F32 tensors read-only instead of
  *                        copying them to private heap (default 0; CPU-only)
  *   K3_EXPERT_GB=N       routed-expert LRU cache budget (default 8)
- *   K3_VK=0|1            Vulkan tier (build with `make VK=1 kimi_k3`; default
- *                        1 when built): shared experts VRAM-resident + a
- *                        fill-once native-MXFP4 routed-expert tier; resident
- *                        experts skip disk AND CPU at decode. CPU fallback
- *                        everywhere; output identical.
- *   K3_VK_GB=N           VRAM cap for the tier (default: driver budget)
- *   K3_VK_UP=N|auto      routed-expert uploads per step (default 8). `auto`
- *                        bounds the inline upload time to a fraction of the
- *                        measured decode step (K3_VK_FILL_FRAC, default 0.25)
- *                        instead of a fixed count — a slow bus stops stalling
- *                        decode, a fast one fills the tier sooner.
+ *   COLI_MODEL_MIRROR=d1;d2  copies of the shards on other drives (st.h checks
+ *                        that each file is equal to the primary's). A layer's
+ *                        routed experts live in one shard, so with one drive
+ *                        only that drive reads, and K3_DIRS cannot spread a
+ *                        layer. With copies, the misses of one batch go to all
+ *                        drives (mirror_policy.h): O_DIRECT reads round-robin
+ *                        by weight, buffered reads (K3_DIRECT=0) one fixed
+ *                        drive per expert. A shard that a copy lacks stays on
+ *                        the primary.
+ *   COLI_DISK_WEIGHTS=a,b,.. one positive weight per drive, the primary first
+ *                        (unset = measured at startup)
+ *   COLI_VULKAN=1        (build with `make VK=1 kimi_k3`) the routed experts
+ *                        on the shared Vulkan expert tier (vk_tier.c, the
+ *                        COLI_VK_TIER* variables), the shared experts where
+ *                        COLI_VK_DENSE puts the dense matrices. CPU fallback
+ *                        everywhere; the tier's experts match K3_IDOT=0.
+ *   COLI_VK_CHAIN=0|1|2  with COLI_VULKAN=1: every layer's dense part on the
+ *                        device, one frame per layer up to the router
+ *                        (kimi_k3_chain.h; 2: prompts only). Default: on a
+ *                        discrete GPU, off on an integrated one (not measured).
+ *   K3_VK=0|1            the old switch, an alias: 1 = COLI_VULKAN=1, 0 = the
+ *                        device stays closed. Unset: COLI_VULKAN decides.
+ *   K3_VK_GB=N           alias of COLI_VK_TIER_GB (when that is unset)
+ *   K3_VK_UP=N           alias of COLI_VK_TIER_RATE (when that is unset);
+ *                        `auto` and K3_VK_FILL_FRAC do nothing any more
  *   K3_METAL=0|1         Metal tier (build with `make METAL=1 kimi_k3`; Phase 4:
  *                        scaffolding only — dispatch hooks present, forward NOT
  *                        IMPLEMENTED; all ops fall through to CPU).
@@ -100,22 +114,30 @@
 #ifdef _OPENMP
 #include <omp.h>
 #endif
-#ifdef __APPLE__
-#include <sys/sysctl.h>
-#include <mach/mach.h>
-#endif
+#include "cpu_check.h"   /* the processor runs what this build assumes, or it says so (#1979) */
 #include "cli_args.h"
+#define ST_GGUF   /* a gguf_import folder reads as the checkpoint (st_gguf.h) */
 #include "st.h"
+#include "mirror_policy.h"   /* COLI_MODEL_MIRROR: which drive serves an expert read (#812) */
+#include "ggml_view.h"
 #include "tok.h"
 #include "quant.h"
 #ifdef COLI_CUDA
 #include "backend_cuda.h"
+#include "cu_dense.h"      /* the dense matrices on the CUDA tier's device, a matrix at a time */
 #endif
 #include "omp_tune.h"
+#include "coli_env.h"
 #include "route_trace.h"
+#include "vk_tier.h"       /* the shared Vulkan routed-expert tier (COLI_VULKAN=1; stubs without VK=1) */
+#include "xtier.h"         /* that tier on the CUDA device too (cu_tier.h): XT(f) */
 #include "kv_prefix.h"
+#include "park.h"   /* a short request keeps the conversation aside (COLI_PARK) */
+#include "pin_pool.h"   /* coli_pin_slots_wanted: quanti scatti tenere */
 #include "hybrid_split.h"                    /* KV prefix reuse (shared) */
 #include "serve_codec.h"
+#include "serve_budget.h"
+#include "argmax_first.h"   /* serve_sample's greedy pick */
 #ifdef COLI_SEGMENT_ADAPTER
 #include "segment_runtime.h"
 #include "segment_adapters.h"
@@ -149,11 +171,18 @@ typedef struct {
 } Cfg;
 
 /* ---------- RAM-resident or read-only mapped weight ---------- */
-typedef struct { int fmt; float *f; int8_t *q8; uint8_t *q4; float *s; int O, I, gs;
+/* fmt 0 f32, 1 int8 rows, 4 int4 groups, 100 + t a GGUF's rows in ggml type t (gg, the
+ * file's blocks, multiplied with ggml_quants.h's kernels) */
+typedef struct { int fmt; float *f; int8_t *q8; uint8_t *q4; float *s; uint8_t *gg; int O, I, gs;
                  void *vk;    /* ColiVkTensor* once uploaded (K3_VK); NULL = CPU only */
                  void *metal; /* ColiMetalTensor* once registered (K3_METAL); NULL = CPU only */
+                 void *cu; int cu_no;   /* COLI_CUDA: the device's copy (cu_dense.h), NULL before its
+                                         * first use; cu_no once the matrix stays the CPU's */
                  st_mapped_raw data_map, scale_map;
-                 int mapped; } W;
+                 int mapped;
+                 /* COLI_VULKAN: how to read it back from disk (k3_w_reload), and 1 while the
+                  * device holds it alone (COLI_VK_DENSE_HOST, the host copy dropped) */
+                 char *vk_name; int vk_bits, vk_gone; } W;
 
 typedef struct {                          /* KDA layer */
     W q, k, v, o, g;
@@ -162,19 +191,21 @@ typedef struct {                          /* KDA layer */
     float *bp;                            /* beta proj f32 [heads,hidden] */
     float *dt, *A, *onw;                  /* dt_bias[proj], exp(A_log)[heads], o_norm[hd] */
     void   *metal_fa, *metal_fb, *metal_bp; /* Metal tensor wrappers for f32 weights */
+    void   *vk_fa, *vk_fb, *vk_bp;          /* COLI_VK_DENSE_HOST: the chain's device copies, for the per-matrix path */
 } Kda;
 
 typedef struct {                          /* gated MLA layer */
     W qa, qb, kva, kvb, o, g;
     float *qa_ln, *kva_ln;
     /* DSA indexer (full layers only, optional) */
-    W      wk, wq, wp;                    /* [index_hd x {hidden, q_lora, index_hd}] */
-    float  *knw, *knb;                    /* key layernorm [index_hd] */
+    W      wk, wq, wp;                    /* [index_hd x hidden], [index_nh*index_hd x q_lora], [index_nh x hidden] */
+    float  *knw, *knb;                    /* the key's LayerNorm [index_hd] */
     float  *Ic;                           /* indexer cache [max_t * index_hd] */
 } Mla;
 
 typedef struct {                          /* LatentMoE */
     float *router, *rbias, *lat_norm;     /* [E,hidden] f32, [E], [latent] */
+    void  *vk_router;                     /* COLI_VK_DENSE_HOST: the chain's device copy, for the per-matrix path */
     W lat_down, lat_up, sh_gate, sh_up, sh_down;
 } Moe;
 
@@ -188,8 +219,10 @@ typedef struct {
 
 /* ---------- routed-expert streaming (native MXFP4 from the HF shards) ---- */
 typedef struct { int fd[6]; int64_t off[6]; int contig; } ERef;  /* w1p w1s w2p w2s w3p w3s */
+#ifndef KIMI_K3_NO_MAIN
 static char g_k3_usage[2100];   /* <snap>/.coli_usage, or COLI_USAGE */
-typedef struct { int eid; uint8_t *buf, *base; uint64_t used; int pinned; } Slot;
+#endif
+typedef struct { int eid; uint8_t *buf, *base; uint64_t used; int pinned; int li; } Slot;   /* li: the layer it was read for */
 /* pinned: seeded from .coli_usage at startup and never evicted. The LRU adapts to
  * THIS session; the pin knows the history of every session before it. Capped at
  * half the layer budget so the adaptive half always survives — an all-pinned cache
@@ -202,6 +235,20 @@ typedef struct {
     int *slot_by_expert;                  /* expert id -> local slot, -1 if absent */
     int n, cap;
 } LCache;
+
+/* One conversation's state for a multiplexed serve (KV_SLOTS>1, serve_mux below):
+ * every KDA layer's recurrent state and its three convolution windows, every MLA
+ * layer's latent caches and its index keys, their capacity and the record of the
+ * tokens they hold. The Model holds the conversation a prefill runs on (k3_seq_swap
+ * trades it for a parked one); a multiplexed decode step parks them all and reads
+ * each row's from its K3Row. */
+typedef struct {
+    float **kstate, **cwq, **cwk, **cwv, **Lc, **Rc, **Ic;
+    int max_t;
+    kv_prefix kvp;
+} K3Seq;
+typedef struct { K3Seq *seq; int pos; } K3Row;
+static int g_k3_mux_slots=1;   /* KV_SLOTS: the conversations a serve decodes at once */
 
 typedef struct {
     Cfg c;
@@ -230,12 +277,20 @@ typedef struct {
     LCache *ecache;
     uint8_t **ehit;                       /* experts routed this turn, for HITS (dashboard Brain) */
     int64_t e_w1p, e_w1s, e_w2p, e_w2s, e_slot;
+    /* A GGUF's routed experts (gx): per layer the ggml types and bytes of w1 (gate), w3 (up)
+     * and w2 (down), at gx_t / gx_len[3 * layer + k]; a slot holds them in that order, the
+     * file's blocks, and e_slot is the largest layer's. */
+    int gx; int *gx_t; int64_t *gx_len;
     uint64_t clock, hits, miss, ebytes;
+    MirrorPolicy mir;                     /* COLI_MODEL_MIRROR copies (mirror_policy.h), zeroed = off */
     double t_attn, t_moe, t_eload, t_head;
     FILE *trace;
+    /* A multiplexed decode step (k3_step_rows): row t is the token at
+     * mux_rows[t].pos of mux_rows[t].seq; NULL in every other forward. */
+    const K3Row *mux_rows;
 } Model;
 
-static double now_s(void){ struct timespec t; clock_gettime(CLOCK_MONOTONIC,&t); return t.tv_sec+t.tv_nsec*1e-9; }
+static double now_s(void) { return compat_now_s(); }
 
 /* How many expert slots per layer fit a budget. PURE -- no globals, no model,
  * no I/O -- so the arithmetic that #855 got wrong can be tested against the
@@ -258,34 +313,16 @@ static int k3_cap_for_ram(double budget_gb, double resident_gb, double reserve_g
 }
 
 /* Memory the OS says is still reclaimable without swapping, in GB; 0 if unknown.
- * The same quantity colibri.c's cap_for_ram() budgets against -- Linux
- * MemAvailable, Windows ullAvailPhys, macOS free+inactive+purgeable. #855. */
-static double k3_mem_avail(void){
-#ifdef _WIN32
-    double total=0, avail=0; compat_meminfo(&total,&avail); return avail;
-#elif defined(__APPLE__)
-    int64_t pgsz=0; size_t sl=sizeof(pgsz);
-    if(sysctlbyname("hw.pagesize",&pgsz,&sl,NULL,0)||pgsz<=0) pgsz=16384;
-    vm_statistics64_data_t vs; mach_msg_type_number_t nc=HOST_VM_INFO64_COUNT;
-    if(host_statistics64(mach_host_self(),HOST_VM_INFO64,(host_info64_t)&vs,&nc)!=KERN_SUCCESS)
-        return 0;
-    return (double)(vs.free_count+vs.inactive_count+vs.purgeable_count)*(double)pgsz/1e9;
-#else
-    FILE *f=fopen("/proc/meminfo","r"); if(!f) return 0;
-    char ln[256]; double kb=0;
-    while(fgets(ln,sizeof(ln),f)) if(sscanf(ln,"MemAvailable: %lf",&kb)==1) break;
-    fclose(f); return kb/1e6;
-#endif
-}
-static double rss_gb(void){ struct rusage r; getrusage(RUSAGE_SELF,&r);
-#if defined(__APPLE__)
-    return r.ru_maxrss/(1024.0*1024.0*1024.0);
-#else
-    return r.ru_maxrss/(1024.0*1024.0);
-#endif
-}
-static float *falloc(int64_t n){ float *p=malloc((size_t)n*sizeof(float)); if(!p){fprintf(stderr,"OOM %lld floats\n",(long long)n);exit(1);} return p; }
-static float *fcalloc(int64_t n){ float *p=calloc((size_t)n,sizeof(float)); if(!p){fprintf(stderr,"OOM %lld floats\n",(long long)n);exit(1);} return p; }
+ * compat_mem_available_gb, the quantity colibri.c's cap_for_ram() budgets
+ * against: Linux MemAvailable bounded by a container's cgroup, Windows
+ * ullAvailPhys bounded by the commit still grantable, macOS
+ * free+file-backed+purgeable. #855. */
+static double k3_mem_avail(void){ return compat_mem_available_gb(); }
+static double rss_gb(void) { return compat_rss_gb(); }
+static inline float *falloc(int64_t n){ return coli_falloc(n); }
+static float *fcalloc(int64_t n){
+    if(n<0 || (uint64_t)n > SIZE_MAX/sizeof(float)){ fprintf(stderr,"alloc size overflow: %lld floats\n",(long long)n); exit(1); }
+    float *p=calloc((size_t)n,sizeof(float)); if(!p){fprintf(stderr,"OOM %lld floats\n",(long long)n);exit(1);} return p; }
 /* Aligned + zeroed alloc. Metal's wrap() only takes the zero-copy (newBufferWithBytesNoCopy)
  * path when the pointer AND size are 16384-aligned; otherwise it makes a private GPU copy
  * that is never synced back. Buffers the GPU WRITES and must persist across tokens (KDA
@@ -310,126 +347,167 @@ static void rmsnorm_(float *out, const float *x, const float *w, int D, float ep
     for(int i=0;i<D;i++) out[i]=x[i]*r*w[i];
 }
 
-/* ---------- DSA (Dictionary Sparse Attention) CPU helpers ---------- */
-/* L'indexer DSA e' COSTRUITO ma non COLLEGATO (#1333): l'unica funzione che
- * leggerebbe la cache Ic per scegliere le posizioni top-K, dsa_score_single qui
- * sotto, non ha nessun chiamante -- una grep su tutto il repo trova solo la sua
- * definizione.
- *
- * Finche' resta cosi' l'attenzione e' densa e il sottosistema e' lavoro pagato e
- * mai letto: CINQUE tensori dal disco per ogni layer DSA (w_k, w_q, w_p, kn_w,
- * kn_b -- e w_q, w_p, kn_b non sono toccati nemmeno dal codice morto), la cache
- * Ic da [max_t * index_hd] float per layer, e per ogni token un matmul piu'
- * rmsnorm piu' rope.
- *
- * Spento di default, non cancellato: quel che manca e' collegare
- * dsa_score_single, e chi lo fara' ha bisogno di questi pesi. KIMI_DSA_INDEXER=1
- * li ricarica. Avvertenza per chi ci mettera' mano: collegarlo CAMBIA le uscite
- * -- l'attenzione diventa sparsa dove oggi e' densa -- quindi va fatto contro
- * l'oracolo token-exact, non a occhio. */
-static int k3_dsa_indexer_on(void){
+/* ---------- DSA: Kimi K3.1's indexer (Gated DSA on its full-attention layers) ----------
+ * K3.1 is K3 with DeepSeek Sparse Attention on the gated MLA layers (text_config.dsa_config;
+ * K3 has none, and its full layers attend densely). Per position s a layer keeps the key
+ * k_s = LayerNorm(W_k x_s) (weight and bias, eps 1e-6) in Ic; per token the queries
+ * q_h = W_qb qa (qa: the q_lora latent after its RMSNorm, the one q_b reads) and the head
+ * weights w_h = W_p x score every position of the context as
+ *     I_s = sum_h w_h * ReLU(q_h . k_s / sqrt(index_head_dim)) / sqrt(index_num_heads),
+ * and the token attends to the index_topk best positions instead of all of them (on a tie,
+ * the earlier position). A token whose context holds no more than index_topk positions keeps
+ * every one: its attention is K3's dense one, bit for bit. The definition is GLM-5.2's DSA
+ * (colibri.c) with no rotary part (index_rope_dim 0: K3's MLA carries no position either).
+ * KIMI_DSA_INDEXER=0 keeps the attention dense past index_topk: a comparison, not the model. */
+static int k3_dsa_off(void){
     static int cached = -1;
-    if(cached < 0){ const char *e = getenv("KIMI_DSA_INDEXER"); cached = e && *e=='1'; }
+    if(cached < 0){ const char *e = getenv("KIMI_DSA_INDEXER"); cached = e && *e=='0'; }
     return cached;
 }
-
-static void dsa_rope(float *v, int pos, int qk_rope, float base_theta){
-    int half = qk_rope/2;
-    if(qk_rope > 256){ fprintf(stderr,"qk_rope=%d exceeds rope buffer (256)\n",qk_rope); exit(1); }
-    float in[256]; memcpy(in,v,qk_rope*sizeof(float));
-    for(int j=0;j<half;j++){
-        float inv=powf(base_theta,-2.0f*j/qk_rope), ang=pos*inv;
-        float cs=cosf(ang), sn=sinf(ang);
-        float a=in[2*j], b=in[2*j+1];
-        v[j]      = a*cs - b*sn;
-        v[half+j] = b*cs + a*sn;
+static void layernorm_(float *v, const float *w, const float *b, int n, float eps){
+    double mu=0; for(int i=0;i<n;i++) mu+=v[i]; mu/=n;
+    double var=0; for(int i=0;i<n;i++){ double d=v[i]-mu; var+=d*d; } var/=n;
+    float r=1.f/sqrtf((float)var+eps);
+    for(int i=0;i<n;i++) v[i]=((float)(v[i]-mu))*r*w[i]+b[i];
+}
+/* The k-th largest of a[0..n), 1 <= k <= n (Wirth's selection, descending); a is reordered. */
+static float dsa_kth_largest(float *a, int n, int k){
+    int l=0, r=n-1; const int kk=k-1;
+    while(l<r){
+        const float x=a[kk]; int i=l, j=r;
+        do{
+            while(a[i]>x) i++;
+            while(x>a[j]) j--;
+            if(i<=j){ float t=a[i]; a[i]=a[j]; a[j]=t; i++; j--; }
+        }while(i<=j);
+        if(j<kk) l=i;
+        if(kk<i) r=j;
     }
+    return a[kk];
 }
-
-typedef struct { float sc; int idx; } DsaEntry;
-static int dsa_entry_cmp_desc(const void *a,const void *b){
-    float d=((const DsaEntry*)b)->sc-((const DsaEntry*)a)->sc;
-    return d>0?1:d<0?-1:0;
-}
-
-/* dsa_score: multi-head cosine distance + ReLU + weight + top-K select.
- * qi: [nh * index_hd] — per-head indexer query (post-RoPE, post-projection)
- * Ic: [nk * index_hd] — indexer cache rows
- * w32: [nh] — weight scalars from P projection
- * nk: number of cache rows in context
- * sel: output buffer of maxsel ints (sorted desc by score)
- * Returns actual count of selected indices. Caller supplies token-local DsaEntry array. */
-static int dsa_score_single(int *sel, int maxsel, const float *qi, const float *Ic, int index_hd,
-                            const float *w32, int nh, int nk, DsaEntry *entries){
-    if(nk <= 0 || maxsel <= 0) return 0;
+/* The positions one token attends to, in position order: the min(topk, nk) best of its nk by
+ * I_s, a tie to the earlier position. qi [nh * hd], w [nh], Ic [nk * hd]; isc and tmp hold
+ * nk floats each. Returns how many it kept. */
+static int dsa_select(int *sel, int topk, const float *qi, const float *w, const float *Ic,
+                      int nh, int hd, int nk, float *isc, float *tmp){
+    const float wsc=1.f/sqrtf((float)nh), rs=1.f/sqrtf((float)hd);
+    #pragma omp parallel for schedule(static) if(nk >= 4096)
     for(int t=0;t<nk;t++){
-        float s = 0;
+        const float *kt=Ic+(int64_t)t*hd; float a=0;
         for(int h=0;h<nh;h++){
-            float d=0;
-            for(int i=0;i<index_hd;i++) d += qi[(int64_t)h*index_hd+i] * Ic[(int64_t)t*index_hd+i];
-            s += w32[h]*(d>0?d:0); /* ReLU per-head */
+            const float *q=qi+(int64_t)h*hd; float d=0;
+            for(int i=0;i<hd;i++) d+=q[i]*kt[i];
+            d*=rs; if(d>0) a+=w[h]*d;            /* ReLU on the head's score, then its weight */
         }
-        entries[t]=(DsaEntry){s/sqrtf((float)nh), t};
+        isc[t]=a*wsc;
     }
-    int K = nk < maxsel ? nk : maxsel;
-    qsort(entries, nk, sizeof(DsaEntry), dsa_entry_cmp_desc);
-    for(int k=0;k<K;k++) sel[k]=entries[k].idx;
-    return K;
+    const int keep = nk<topk ? nk : topk;
+    if(keep==nk){ for(int t=0;t<nk;t++) sel[t]=t; return nk; }
+    memcpy(tmp,isc,(size_t)nk*sizeof(float));
+    const float thr=dsa_kth_largest(tmp,nk,keep);
+    int above=0; for(int t=0;t<nk;t++) above+=isc[t]>thr;
+    int ties=keep-above, n=0;
+    for(int t=0;t<nk;t++)
+        if(isc[t]>thr || (isc[t]==thr && ties-- > 0)) sel[n++]=t;
+    return n;
 }
 
 /* ---------- W: load-time quantization + matvec ---------- */
-/* ---------- Vulkan tier (K3_VK, build with `make VK=1 kimi_k3`) ----------
- * Two residency classes on the card, both with transparent CPU fallback:
- *  - dense W tensors uploaded once at init (shared experts first): computed
- *    by the existing fmt=1/4 shaders whenever S==1 (w_matmul hook below);
- *  - a fill-once routed-expert tier in fmt=7 (native MXFP4, never re-encoded):
- *    experts enter from freshly-read RAM slots (K3_VK_UP per step) until the
- *    VRAM budget (K3_VK_GB) is reached; resident experts then skip BOTH the
- *    disk read and the CPU matmuls at decode (C==1). */
+/* ---------- Vulkan (COLI_VULKAN=1, build with `make VK=1 kimi_k3`) ----------
+ * Two things on the device, each with the CPU path as its fallback:
+ *  - the routed experts, on the shared routed-expert tier (vk_tier.c): the
+ *    checkpoint's MXFP4 with its ue8m0 group scales, SiTU-GLU on the device, in
+ *    the latent space (the tier's hidden is the latent, its inter moe_inter). It
+ *    fills from the expert history and from the experts the CPU computes, and
+ *    evicts the coldest as the routing moves (moe_forward, k3_vk_tier_start);
+ *  - the shared experts' three matrices, where coli_vk_dense() puts the dense
+ *    matrices (on a discrete GPU the device; on one that shares the CPU's RAM,
+ *    the CPU while the tier is on), run by w_matmul one row at a time (S == 1).
+ * K3_VK, K3_VK_GB and K3_VK_UP were the switches of this engine's own tier
+ * before the shared one; k3_vk_aliases() reads them into the shared names. */
 #ifdef COLI_VULKAN
 #include "backend_vulkan.h"
-static int g_k3_vk=0;                     /* backend live (K3_VK=0 disables) */
-typedef struct { void *w1, *w2, *w3; } VkExp;   /* ColiVkTensor* triple */
-static VkExp *g_vkexp; static int64_t g_vkexp_n;
-static int g_vk_upcap=8, g_vk_up_left=0, g_vk_full=0;
-static int g_vk_up_auto=0;                /* K3_VK_UP=auto: measured budget */
-static double g_vk_fill_frac=0.25;        /* K3_VK_FILL_FRAC of step time */
-static double g_vk_step_ema, g_vk_upload_ema;  /* seconds, decode steps only */
-static int g_vk_cap_now=8;                /* last budget chosen (reporting) */
-static long g_vk_hit=0, g_vk_res=0;
-static double g_vk_gb=0;                  /* K3_VK_GB cap (0 = driver budget) */
-static const char *k3_vk_spv(char *buf, size_t n){
-    const char *env=getenv("COLI_VK_SHADERS");
-    struct stat st;
-    if(env&&*env){
-        if(!stat(env,&st)&&S_ISDIR(st.st_mode)){ snprintf(buf,n,"%s/qmatmul.spv",env); return buf; }
-        return env;
+#include "vk_chain.h"                     /* vkc_fit: how many layers the dense chain places (a partial chain) */
+static int g_k3_vk=0;                     /* the device is open */
+/* The partial chain (kimi_k3_chain.h, k3c_fit_now): the first g_k3_fit.n layers on the
+ * device, decided once before anything goes up and before the expert cache is sized.
+ * g_k3_partial: something the full chain would place stays on the CPU (layers, the head),
+ * so nothing more goes to the device for the per-matrix path. g_k3_dho_layers and
+ * g_k3_dho_head: what COLI_VK_DENSE_HOST takes off the host (the chain's layers, and the
+ * head only with every layer and the tail on the device). */
+static VkcFit g_k3_fit;
+static int g_k3_fit_done, g_k3_partial;
+static int g_k3_dho_layers=1<<30, g_k3_dho_head=1;
+/* COLI_VK_DENSE_HOST: the dense matrices on the device only (k3_dho_*): every W the
+ * chain does not run goes to the device through w_matmul, prompts included */
+static int g_k3_dho=0;
+static void k3_w_reload(W *w);            /* below, beside w_load */
+static int k3_in_par(void){
+#ifdef _OPENMP
+    return omp_in_parallel();
+#else
+    return 0;
+#endif
+}
+/* Did the run ask for the device? K3_VK, when set, decides (0: never, any other
+ * number: yes, as COLI_VULKAN=1); unset, COLI_VULKAN does, as for every engine. */
+static int k3_vk_requested(void){
+    const char *k=getenv("K3_VK");
+    if(k&&*k) return atoi(k)!=0;
+    const char *v=getenv("COLI_VULKAN");
+    return v&&*v&&atoi(v)!=0;
+}
+/* The old switches, read as the shared tier's (an explicit shared one wins):
+ *   K3_VK=1     -> COLI_VULKAN=1      (K3_VK=0 keeps the device closed)
+ *   K3_VK_GB=N  -> COLI_VK_TIER_GB=N  (the routed experts' budget)
+ *   K3_VK_UP=N  -> COLI_VK_TIER_RATE=N (promotions per token); `auto` and
+ *                  K3_VK_FILL_FRAC have nothing left to bound: the shared
+ *                  tier uploads on a thread of its own and never holds a step */
+static void k3_vk_aliases(void){
+    const char *k=getenv("K3_VK"), *v=getenv("COLI_VULKAN");
+    if(k&&*k&&atoi(k)&&!(v&&*v&&atoi(v))){
+        setenv("COLI_VULKAN","1",1);
+        fprintf(stderr,"[VK] kimi_k3: K3_VK=%s read as COLI_VULKAN=1\n",k);
     }
-#ifdef __linux__
-    ssize_t k=readlink("/proc/self/exe",buf,n-1);
-    if(k>0){
-        buf[k]=0;
-        char *sl=strrchr(buf,'/');
-        if(sl&&(size_t)(sl+1-buf)+sizeof("shaders/qmatmul.spv")<=n){
-            strcpy(sl+1,"shaders/qmatmul.spv");
-            if(!stat(buf,&st)) return buf;
+    const char *gb=getenv("K3_VK_GB"), *tg=getenv("COLI_VK_TIER_GB");
+    if(gb&&*gb&&atof(gb)>0&&!(tg&&*tg)){
+        setenv("COLI_VK_TIER_GB",gb,1);
+        fprintf(stderr,"[VK] kimi_k3: K3_VK_GB=%s read as COLI_VK_TIER_GB=%s\n",gb,gb);
+    }
+    const char *up=getenv("K3_VK_UP"), *tr=getenv("COLI_VK_TIER_RATE");
+    if(up&&*up&&!(tr&&*tr)){
+        if(!strcmp(up,"auto"))
+            fprintf(stderr,"[VK] kimi_k3: K3_VK_UP=auto has no effect on the shared tier (its uploads never hold a step)\n");
+        else {
+            setenv("COLI_VK_TIER_RATE",up,1);
+            fprintf(stderr,"[VK] kimi_k3: K3_VK_UP=%s read as COLI_VK_TIER_RATE=%s\n",up,up);
         }
     }
-#endif
-    return "shaders/qmatmul.spv";
 }
-static int vk_budget_full(void){
-    double used=0,budget=0;
-    if(!coli_vk_mem_budget(&used,&budget)) return 0;
-    double cap=budget-0.5; if(g_vk_gb>0&&g_vk_gb<cap) cap=g_vk_gb;
-    return used>=cap;
+/* the backend format of a resident W: int8 rows, int4 groups, f32 */
+static int k3_vk_fmt(const W *w){
+    if(w->fmt>=100){ const int be=coli_vk_block_elems(w->fmt); return be>0&&w->I%be==0?w->fmt:-1; }   /* a GGUF's blocks */
+    return w->fmt==1?1 : w->fmt==4?4 : w->fmt==0?10 : -1; }
+/* the format the device holds w in: an f32 W as bf16 or f16 where that holds it exactly */
+static int k3_vk_dev_fmt(const W *w){ return w->fmt==0&&w->f?coli_vk_f32_fmt(w->f,(size_t)w->I*w->O):k3_vk_fmt(w); }
+/* w's device copy into *t on device dev (0 or 1, the second) */
+static int k3_vk_ensure(W *w, ColiVkTensor **t, int dev){
+    int fmt=k3_vk_fmt(w);
+    if(fmt<0||w->mapped) return 0;
+    if(fmt==10) return coli_vk_tensor_ensure_f32(t,w->f,w->I,w->O,dev);
+    if(fmt>=100) return dev?coli_vk_tensor_ensure2(t,w->gg,NULL,fmt,w->I,w->O,0):coli_vk_tensor_ensure(t,w->gg,NULL,fmt,w->I,w->O,0);
+    const void *src=fmt==1?(const void*)w->q8:(const void*)w->q4;
+    return dev?coli_vk_tensor_ensure2(t,src,w->s,fmt,w->I,w->O,fmt==4?w->gs:0)
+              :coli_vk_tensor_ensure(t,src,w->s,fmt,w->I,w->O,fmt==4?w->gs:0);
 }
 static int w_vk_upload(W *w){
     if(w->vk) return 1;
-    int fmt = w->fmt==1?1 : w->fmt==4?4 : -1;
-    if(fmt<0) return 0;
-    return coli_vk_tensor_ensure((ColiVkTensor**)&w->vk,
-        fmt==1?(const void*)w->q8:(const void*)w->q4,w->s,fmt,w->I,w->O,w->gs);
+    return k3_vk_ensure(w,(ColiVkTensor**)&w->vk,0);
+}
+/* y = x W^T on the device by w's copy (up already) */
+static int k3_w_vk_mm(const W *w, float *y, const float *x, int S){
+    if(w->fmt==0) return coli_vk_matmul_f32((ColiVkTensor**)&((W*)w)->vk,y,x,NULL,S,w->I,w->O);
+    return coli_vk_matmul((ColiVkTensor**)&((W*)w)->vk,y,x,NULL,NULL,k3_vk_fmt(w),S,w->I,w->O,w->gs);
 }
 #endif
 /* ---------- Metal tier (K3_METAL, build with `make METAL=1 kimi_k3`) ----------
@@ -473,11 +551,25 @@ static void w_matmul(float *y, const float *x, const W *w, int S){
     }
 #endif
 #ifdef COLI_VULKAN
-    if(g_k3_vk&&S==1&&w->vk&&
-       coli_vk_matmul((ColiVkTensor**)&((W*)w)->vk,y,x,NULL,NULL,w->fmt,1,w->I,w->O,w->gs))
+    if(g_k3_vk&&S==1&&w->vk&&!g_k3_dho&&k3_w_vk_mm(w,y,x,1))
         return;
+    /* device only: every row count, from the main thread (one command buffer) */
+    if(g_k3_dho&&g_k3_vk&&w->vk&&S>=1&&S<=65535&&!k3_in_par()&&k3_w_vk_mm(w,y,x,S))
+        return;
+    if(w->vk_gone) k3_w_reload((W*)w);    /* the CPU needs a matrix the device held alone (a lost device) */
+#endif
+#ifdef COLI_CUDA
+    {   /* the dense part on the CUDA tier's device (cu_dense.h; off unless it opened) */
+        const void *d=w->fmt==0?(const void*)w->f:w->fmt==1?(const void*)w->q8:w->fmt==4?(const void*)w->q4:(const void*)w->gg;
+        if(cud_mm(&((W*)w)->cu,&((W*)w)->cu_no,y,x,S,w->fmt,d,w->s,w->O,w->I,w->gs)) return;
+    }
 #endif
     if(w->fmt==0)      matmul(y,x,w->f,S,w->I,w->O);
+    else if(w->fmt>=100){   /* a GGUF's blocks */
+        ColiTensorView v={0}; v.format=COLI_TENSOR_GGML; v.data=w->gg; v.rows=w->O; v.columns=w->I;
+        v.block_columns=(uint32_t)(w->fmt-100);
+        if(coli_ggml_matmul(y,&v,x,S)){ fprintf(stderr,"w_matmul: ggml type %d failed\n",w->fmt-100); exit(1); }
+    }
     else if(w->fmt==1) matmul_q(y,x,w->q8,w->s,S,w->I,w->O);
     else if(w->fmt==4) matmul_i4_grouped(y,x,w->q4,w->s,S,w->I,w->O,w->gs);
     else { fprintf(stderr,"w_matmul: bad fmt %d\n",w->fmt); exit(1); }
@@ -534,6 +626,8 @@ static float g_k3_topp=0.f;              /* K3_TOPP: routed-expert top-p pruning
 enum { K3_CKPT_MAX = 8 };
 static size_t k3_ckpt_blob_floats(const Model *m); /* def. with the ckpt block */
 static double k3_ckpt_reserve_gb(const Model *m, int slots);
+static size_t k3_ps_plan(void);           /* the prefix store's budget (prefix_store.h), planned with the RAM */
+static double g_k3_ram_later;            /* the KV cache and checkpoints the serve allocates after the plan (bytes) */
 static int g_k3_ckpt_slots=0;            /* COLI_K3_CKPT: recurrent-state checkpoint
                                           * slots. STRICTLY OPT-IN, 0 = off (default,
                                           * engine behaves exactly as before). */
@@ -572,7 +666,10 @@ static void w_map_prepared(Model *m, W *w, const char *name, const char *scale_n
 static void w_release_host(W *w){
     if(!w) return;
     if(w->mapped){ st_unmap_raw(&w->scale_map); st_unmap_raw(&w->data_map); }
-    else { free(w->f); free(w->q8); free(w->q4); free(w->s); }
+    else { free(w->f); free(w->q8); free(w->q4); free(w->s); free(w->gg); }
+#ifdef COLI_VULKAN
+    free(w->vk_name);
+#endif
     memset(w,0,sizeof(*w));
 }
 
@@ -581,6 +678,22 @@ static void w_load(Model *m, W *w, const char *name, int O, int I, int bits){
     st_tensor *t=st_find(&m->S,nm);
     if(!t) st_die_missing(&m->S,nm);
     memset(w,0,sizeof(*w)); w->O=O; w->I=I;
+#ifdef COLI_VULKAN
+    w->vk_name=strdup(name); w->vk_bits=bits;   /* to read it back as it is read now (k3_w_reload) */
+    if(!w->vk_name){fprintf(stderr,"OOM weight name\n");exit(1);}
+#endif
+    if(st_is_ggml(t->dtype)){
+        /* a GGUF's (st_gguf.h): the file's blocks as they are, K3_BITS not applied (the file
+         * chose each matrix's type); the F32 / F16 / BF16 ones come as the checkpoint's */
+        const int gt=st_ggml_type(t->dtype);
+        const int64_t rb=gq_row_bytes(gt,I);
+        if(rb<0||t->nbytes!=rb*O){
+            fprintf(stderr,"%s: %lld bytes, not %d rows of %d in ggml type %s\n",nm,(long long)t->nbytes,O,I,gq_type_name(gt)); exit(1); }
+        w->fmt=100+gt; w->gg=malloc((size_t)t->nbytes);
+        if(!w->gg){fprintf(stderr,"OOM %s\n",nm);exit(1);}
+        st_read_raw(&m->S,nm,w->gg,1);
+        return;
+    }
     if(t->dtype==3){
         /* repacked container (tools/k3_repack.py): pre-quantized U8 + .qs f32
          * scales — no load-time quantization, K3_BITS is ignored for these
@@ -685,8 +798,150 @@ static float *f32_load(Model *m, const char *name, int64_t want){
     st_tensor *t=st_find(&m->S,nm);
     if(!t) st_die_missing(&m->S,nm);
     if(want>0 && t->numel!=want){ fprintf(stderr,"%s: numel %lld != %lld\n",nm,(long long)t->numel,(long long)want); exit(1); }
-    float *p=falloc(t->numel); st_read_f32(&m->S,nm,p,0); return p;
+    float *p=falloc(t->numel);
+    if(st_is_ggml(t->dtype)){   /* a GGUF's quantized one (the KDA's f_a and f_b): its rows dequantized */
+        const int gt=st_ggml_type(t->dtype); const int64_t cols=t->shape[t->rank-1], rows=t->numel/cols;
+        const int64_t rb=gq_row_bytes(gt,cols);
+        uint8_t *raw=malloc((size_t)t->nbytes);
+        if(rb<0||rb*rows!=t->nbytes||!raw){ fprintf(stderr,"%s: not rows of %lld in ggml type %s\n",nm,(long long)cols,gq_type_name(gt)); exit(1); }
+        st_read_raw(&m->S,nm,raw,1);
+        for(int64_t r=0;r<rows;r++) gq_dequant_row(gt,raw+r*rb,p+r*cols,(int)cols);
+        free(raw);
+        return p;
+    }
+    st_read_f32(&m->S,nm,p,0); return p;
 }
+
+/* A W from O rows of I floats it takes over: f32 at 32 bits, else int8 rows with a scale each
+ * (a GGUF's MLA kv_b, rebuilt from its per-head k_b and v_b). */
+static void w_set_f32(W *w, float *f, int O, int I, int bits){
+    memset(w,0,sizeof(*w)); w->O=O; w->I=I;
+    if(bits>=32){ w->fmt=0; w->f=f; return; }
+    w->fmt=1; w->q8=malloc((size_t)O*I); w->s=falloc(O);
+    if(!w->q8){fprintf(stderr,"OOM int8 rows\n");exit(1);}
+    for(int r=0;r<O;r++){ const float *src=f+(int64_t)r*I;
+        float am=0; for(int i=0;i<I;i++){ float a=fabsf(src[i]); if(a>am)am=a; }
+        float sc=am/127.f; if(sc<1e-20f)sc=1e-20f; w->s[r]=sc; float inv=1.f/sc;
+        int8_t *dst=w->q8+(int64_t)r*I;
+        for(int i=0;i<I;i++){ int v=(int)lrintf(src[i]*inv); if(v>127)v=127; if(v<-127)v=-127; dst[i]=(int8_t)v; } }
+    free(f);
+}
+static int k3_has(Model *m, const char *name){ char nm[1100]; snprintf(nm,sizeof(nm),"%s%s",m->pfx,name); return st_has(&m->S,nm); }
+
+#ifdef COLI_VULKAN
+/* ---- the dense matrices on the device only (COLI_VK_DENSE_HOST) -----------------
+ * Decided once the device is open and before the expert cache is sized (k3_dho_decide),
+ * so the cache counts the dense weights out of RAM; placed in k3_vk_tier_start: every W
+ * goes up into its own vk (the chain adopts those copies), then its host copy is
+ * dropped, and the f32 matrices only the chain multiplies on the device (the routers,
+ * the KDA decay and beta projections) are dropped once the chain holds them. The CPU
+ * reads a matrix back from disk when it needs it after all: w_matmul after a lost
+ * device, the CPU MLA path's kv_b rows, the CPU KDA and router matmuls (k3_f32_need). */
+static Model *g_k3_dho_model;
+static int k3_dho_keeps(const W *w);
+static size_t g_k3_dho_bytes;             /* what will be dropped: RAM the expert cache may count on */
+static pthread_mutex_t g_k3_dho_mx=PTHREAD_MUTEX_INITIALIZER;
+static size_t k3_w_host_bytes(const W *w){
+    if(w->fmt==0) return w->f?(size_t)w->O*w->I*4:0;
+    if(w->fmt==1) return w->q8?(size_t)w->O*w->I+(size_t)w->O*4:0;
+    if(w->fmt==4) return w->q4?(size_t)w->O*((w->I+1)/2)+(size_t)w->O*((w->I+w->gs-1)/w->gs)*4:0;
+    if(w->fmt>=100) return w->gg?(size_t)gq_row_bytes(w->fmt-100,w->I)*(size_t)w->O:0;
+    return 0;
+}
+static void k3_w_reload(W *w){
+    pthread_mutex_lock(&g_k3_dho_mx);
+    if(w->vk_gone){
+        Model *m=g_k3_dho_model;
+        if(!m||!w->vk_name){fprintf(stderr,"[VK] kimi_k3: a dense matrix the device held alone cannot be read back\n");exit(1);}
+        W t; w_load(m,&t,w->vk_name,w->O,w->I,w->vk_bits);
+        if(t.fmt!=w->fmt||t.gs!=w->gs){fprintf(stderr,"[VK] kimi_k3: %s came back in another form\n",w->vk_name);exit(1);}
+        w->f=t.f; w->q8=t.q8; w->q4=t.q4; w->s=t.s; w->gg=t.gg;
+        free(t.vk_name);
+        w->vk_gone=0;
+        coli_vk_dense_host_reloaded(k3_w_host_bytes(w));
+    }
+    pthread_mutex_unlock(&g_k3_dho_mx);
+}
+/* The f32 matrices the chain holds on the device: where each lives, and its name. */
+typedef struct { float **p; char name[160]; int64_t n; } K3F32Home;
+static K3F32Home *g_k3_f32; static int g_k3_f32_n;
+/* A dropped f32 matrix the CPU needs: read it back (NULL is "dropped": loaded ones never are). */
+static void k3_f32_need(float **p){
+    if(*p) return;
+    pthread_mutex_lock(&g_k3_dho_mx);
+    if(!*p){
+        for(int i=0;i<g_k3_f32_n;i++) if(g_k3_f32[i].p==p){
+            *p=f32_load(g_k3_dho_model,g_k3_f32[i].name,g_k3_f32[i].n);
+            coli_vk_dense_host_reloaded((size_t)g_k3_f32[i].n*4);
+            break;
+        }
+        if(!*p){fprintf(stderr,"[VK] kimi_k3: an f32 matrix the device held alone cannot be read back\n");exit(1);}
+    }
+    pthread_mutex_unlock(&g_k3_dho_mx);
+}
+#define K3_F32_NEED(p) k3_f32_need(&(p))
+/* y = x W^T on the device with the chain's copy of an f32 matrix (the device only: the CPU
+ * may hold none); 0 = the CPU multiplies, reading the matrix back first if it must. */
+static int k3_f32_dev(void *t, float *y, const float *x, int S, int I, int O){
+    return g_k3_dho&&g_k3_vk&&t&&S>=1&&S<=65535&&!k3_in_par()&&
+           coli_vk_matmul_f32((ColiVkTensor**)&t,y,x,NULL,S,I,O);
+}
+#define K3_F32_DEV(t,y,x,S,I,O) k3_f32_dev(t,y,x,S,I,O)
+/* Every W of the model, in a fixed order (with a partial chain, its layers' and the head
+ * only when it goes to the device as well). */
+static void k3_dho_each(Model *m, void (*f)(W *, size_t *, int *), size_t *b, int *n){
+    for(int i=0;i<m->c.n_layers&&i<g_k3_dho_layers;i++){
+        Layer *l=&m->L[i];
+        if(l->kda){ Kda *a=&l->a; W *ws[]={&a->q,&a->k,&a->v,&a->g,&a->o}; for(size_t k=0;k<5;k++) f(ws[k],b,n); }
+        else { Mla *a=&l->m; W *ws[]={&a->qa,&a->qb,&a->kva,&a->kvb,&a->o,&a->g,&a->wk,&a->wq,&a->wp}; for(size_t k=0;k<9;k++) f(ws[k],b,n); }
+        if(l->sparse){ Moe *o=&l->moe; W *ws[]={&o->lat_down,&o->lat_up,&o->sh_gate,&o->sh_up,&o->sh_down}; for(size_t k=0;k<5;k++) f(ws[k],b,n); }
+        else { W *ws[]={&l->d_gate,&l->d_up,&l->d_down}; for(size_t k=0;k<3;k++) f(ws[k],b,n); }
+    }
+    if(m->has_head&&g_k3_dho_head) f(&m->lm_head,b,n);
+}
+static void k3_dho_count(W *w, size_t *b, int *n){ size_t x=k3_w_host_bytes(w); if(x&&!w->mapped&&k3_vk_fmt(w)>0&&!k3_dho_keeps(w)){ *b+=x; (*n)++; } }
+/* the same matrices at the bytes the device will hold (an f32 one as bf16 or f16 where exact) */
+static void k3_dho_count_dev(W *w, size_t *b, int *n){
+    size_t x=k3_w_host_bytes(w);
+    if(x&&!w->mapped&&k3_vk_fmt(w)>0&&!k3_dho_keeps(w)){ *b+=w->fmt==0?coli_vk_f32_payload(w->f,w->I,w->O):x; (*n)++; }
+}
+/* The f32 matrices the chain multiplies on the device, at the bytes it holds them in (bf16
+ * where exact): the routers, the KDA decay pair and beta. */
+static size_t k3_dho_f32_bytes(const Model *m){
+    const Cfg *c=&m->c; size_t b=0;
+    for(int i=0;i<c->n_layers&&i<g_k3_dho_layers;i++){
+        const Layer *l=&m->L[i];
+        if(l->sparse&&l->moe.router) b+=coli_vk_f32_payload(l->moe.router,c->hidden,c->n_experts);
+        if(l->kda&&l->a.fa) b+=coli_vk_f32_payload(l->a.fa,c->hidden,c->kda_hd)+coli_vk_f32_payload(l->a.fb,c->kda_hd,c->kda_proj)+
+                              coli_vk_f32_payload(l->a.bp,c->hidden,c->kda_heads);
+    }
+    return b;
+}
+/* Once the device is open and before the expert cache is sized: the decision, with the
+ * chain's own decision asked silently (k3c_start prints it later). The cache counts the
+ * W matrices out of RAM; the f32 ones only leave once the chain has them, so it does not
+ * count on those. */
+static int k3c_fit_now(Model *m, int tier_on, int cuda_on);   /* kimi_k3_chain.h */
+static void k3_dho_decide(Model *m, int tier_on, int cuda_on){
+    if(!g_k3_vk) return;
+    int chain=!cuda_on&&coli_vk_chain_decide(NULL,tier_on,COLI_VK_CHAIN_UNMEASURED)!=COLI_VK_CHAIN_OFF;
+    int dense_on=coli_vk_dense()||chain;
+    if(k3c_fit_now(m,tier_on,cuda_on)){   /* a partial chain: its layers, and the head with the tail */
+        g_k3_dho_layers=g_k3_fit.n; g_k3_dho_head=g_k3_fit.n==m->c.n_layers&&g_k3_fit.tail;
+        chain=g_k3_fit.n>0; dense_on=chain||(coli_vk_dense()&&!g_k3_partial);
+    }
+    size_t b=0,bd=0; int n=0,nd=0;
+    k3_dho_each(m,k3_dho_count,&b,&n);
+    k3_dho_each(m,k3_dho_count_dev,&bd,&nd);
+    int on=coli_vk_dense_host_decide("kimi_k3",dense_on,bd+(chain?k3_dho_f32_bytes(m):0));
+    if(g_k3_fit.L>0) coli_vk_dense_host_layers(g_k3_fit.n,m->c.n_layers);
+    if(!on) return;
+    g_k3_dho=1; g_k3_dho_model=m; g_k3_dho_bytes=b;
+}
+#else
+#define K3_F32_NEED(p) ((void)0)
+#define K3_F32_DEV(t,y,x,S,I,O) 0
+#endif
 
 /* ---------- config ---------- */
 static double req_num(jval *r, const char *k){
@@ -748,21 +1003,34 @@ static void load_cfg(Cfg *c, const char *snap){
     if(!kl||kl->t!=J_ARR){ fprintf(stderr,"config.json: missing kda_layers\n"); exit(1); }
     for(int i=0;i<kl->len;i++){ int v=(int)kl->kids[i]->num;      /* 1-indexed */
         if(v>=1&&v<=c->n_layers) c->is_kda[v-1]=1; }
-    /* DSA indexer (optional — if absent in config, DSA is disabled) */
-    { jval *jn=json_get(tc,"index_hd");   c->index_hd   = jn&&jn->t==J_NUM ? (int)jn->num : 0; }
-    { jval *jn=json_get(tc,"index_nh");   c->index_nh   = jn&&jn->t==J_NUM ? (int)jn->num : 0; }
-    { jval *jn=json_get(tc,"index_topk"); c->index_topk = jn&&jn->t==J_NUM ? (int)jn->num : 0; }
-    if(c->index_hd > 0){
-        /* Default: all MLA layers are "full" DSA layers (compute own Ic + top-K) */
-        for(int i=0;i<c->n_layers;i++) if(!c->is_kda[i]) c->idx_type[i]=1;
-        jval *il=json_get(tc,"index_layers");
-        if(il && il->t==J_ARR){
-            /* Override: explicit list of 1-indexed full DSA layers */
-            memset(c->idx_type, 0, sizeof(c->idx_type));
-            for(int i=0;i<il->len;i++){ int v=(int)il->kids[i]->num;
-                if(v>=1&&v<=c->n_layers) c->idx_type[v-1]=1; }
-        }
-    }
+    /* DSA (Kimi K3.1): text_config.dsa_config. K3 has none: its full layers attend densely */
+    { jval *dc=json_get(tc,"dsa_config");
+      if(dc && dc->t==J_OBJ && !k3_dsa_off()){
+        jval *jh=json_get(dc,"index_head_dim"), *jn=json_get(dc,"index_num_heads"), *jk=json_get(dc,"index_topk"),
+             *jr=json_get(dc,"index_rope_dim"), *jf=json_get(dc,"index_topk_freq"),
+             *jt=json_get(dc,"index_k_norm_type"), *jl=json_get(dc,"dsa_layers");
+        c->index_hd   = jh&&jh->t==J_NUM ? (int)jh->num : 0;
+        c->index_nh   = jn&&jn->t==J_NUM ? (int)jn->num : 0;
+        c->index_topk = jk&&jk->t==J_NUM ? (int)jk->num : 0;
+        if(c->index_hd<1||c->index_hd>512||c->index_nh<1||c->index_nh>256||c->index_topk<1){
+            fprintf(stderr,"config.json: dsa_config wants index_head_dim 1..512, index_num_heads 1..256 "
+                           "and index_topk >= 1\n"); exit(1); }
+        if(jr && jr->t==J_NUM && jr->num!=0){
+            fprintf(stderr,"config.json: dsa_config.index_rope_dim=%d: this engine's indexer has no rotary "
+                           "part (Kimi K3.1's is 0)\n",(int)jr->num); exit(1); }
+        if(jf && jf->t==J_NUM && jf->num!=1){
+            fprintf(stderr,"config.json: dsa_config.index_topk_freq=%d: this engine runs every DSA layer's "
+                           "own selection (1)\n",(int)jf->num); exit(1); }
+        if(jt && jt->t==J_STR && jt->str && strcmp(jt->str,"layernorm")){
+            fprintf(stderr,"config.json: dsa_config.index_k_norm_type=%s: the indexer's key norm here is a "
+                           "LayerNorm\n",jt->str); exit(1); }
+        if(jl && jl->t==J_ARR){
+            for(int i=0;i<jl->len;i++){ int v=(int)jl->kids[i]->num;      /* 1-indexed */
+                if(v<1||v>c->n_layers||c->is_kda[v-1]){
+                    fprintf(stderr,"config.json: dsa_layers names layer %d, not a full-attention one\n",v); exit(1); }
+                c->idx_type[v-1]=1; }
+        } else for(int i=0;i<c->n_layers;i++) if(!c->is_kda[i]) c->idx_type[i]=1;
+      } }
     jval *b=json_get(root,"bos_token_id"); if(!b) b=json_get(tc,"bos_token_id");
     c->bos = b&&b->t==J_NUM ? (int)b->num : -1;
     jval *e=json_get(root,"eos_token_id"); if(!e) e=json_get(tc,"eos_token_id");
@@ -772,11 +1040,65 @@ static void load_cfg(Cfg *c, const char *snap){
 }
 
 /* ---------- init ---------- */
+/* A GGUF's routed experts: each layer's types from its expert 0 (the file keeps a layer's
+ * experts in one tensor a matrix), every expert's three matrices checked against them. */
+static void expert_table_gguf(Model *m){
+    Cfg *c=&m->c;
+    static const char *const k3m[3]={"w1","w3","w2"};
+    m->gx=1;
+    m->gx_t=malloc((size_t)c->n_layers*3*sizeof(int)); m->gx_len=calloc((size_t)c->n_layers*3,sizeof(int64_t));
+    m->eref=calloc((size_t)c->n_layers*c->n_experts,sizeof(ERef));
+    if(!m->gx_t||!m->gx_len||!m->eref){fprintf(stderr,"OOM expert table\n");exit(1);}
+    for(int i=0;i<c->n_layers*3;i++) m->gx_t[i]=-1;   /* a dense layer's stay so */
+    m->e_slot=0;
+    int shown=-1;
+    for(int li=0;li<c->n_layers;li++){
+        if(!m->L[li].sparse) continue;
+        int64_t slot=0;
+        for(int k=0;k<3;k++){
+            char nm[512]; snprintf(nm,sizeof(nm),"%smodel.layers.%d.block_sparse_moe.experts.0.%s.weight",m->pfx,li,k3m[k]);
+            const st_tensor *t=st_find(&m->S,nm);
+            if(!t) st_die_missing(&m->S,nm);
+            const int rows=k==2?c->latent:c->moe_inter, cols=k==2?c->moe_inter:c->latent;
+            const int gt=st_is_ggml(t->dtype)?st_ggml_type(t->dtype):-1;
+            const int64_t rb=gt>=0?gq_row_bytes(gt,cols):-1;
+            if(rb<0||t->nbytes!=rb*rows){ fprintf(stderr,"%s: not %d rows of %d in a ggml type\n",nm,rows,cols); exit(1); }
+            m->gx_t[3*li+k]=gt; m->gx_len[3*li+k]=t->nbytes; slot+=t->nbytes;
+        }
+        if(slot>m->e_slot) m->e_slot=slot;
+        if(shown<0) shown=li;
+        for(int e2=0;e2<c->n_experts;e2++){
+            ERef *er=&m->eref[(int64_t)li*c->n_experts+e2];
+            for(int k=0;k<6;k++) er->fd[k]=-1;
+            for(int k=0;k<3;k++){
+                char nm[512]; snprintf(nm,sizeof(nm),"%smodel.layers.%d.block_sparse_moe.experts.%d.%s.weight",m->pfx,li,e2,k3m[k]);
+                const st_tensor *t=st_find(&m->S,nm);
+                if(!t||st_ggml_type(t->dtype)!=m->gx_t[3*li+k]||t->nbytes!=m->gx_len[3*li+k]){
+                    fprintf(stderr,"%s: missing, or not the type and bytes of the layer's expert 0\n",nm); exit(1); }
+                er->fd[k]=t->fd; er->off[k]=t->off;
+            }
+            er->contig=0;
+        }
+    }
+    if(shown>=0) fprintf(stderr,"[K3] GGUF experts: %s gate/up, %s down (layer %d), %.1f MB a slot\n",
+                         gq_type_name(m->gx_t[3*shown]),gq_type_name(m->gx_t[3*shown+2]),shown,m->e_slot/1e6);
+    /* the experts' files read without readahead (st_no_readahead): a layer's tensors, and so
+     * expert 0's files, hold all of its experts */
+    for(int li=0;li<c->n_layers;li++) if(m->L[li].sparse)
+        for(int k=0;k<3;k++){ const int fd=m->eref[(int64_t)li*c->n_experts].fd[k]; if(fd>=0) st_no_readahead(&m->S,fd); }
+}
 static void expert_table_init(Model *m){
     Cfg *c=&m->c;
     m->e_w1p=(int64_t)c->moe_inter*(c->latent/2);   m->e_w1s=(int64_t)c->moe_inter*(c->latent/32);
     m->e_w2p=(int64_t)c->latent*(c->moe_inter/2);   m->e_w2s=(int64_t)c->latent*(c->moe_inter/32);
     m->e_slot=2*(m->e_w1p+m->e_w1s)+m->e_w2p+m->e_w2s;
+    for(int li=0;li<c->n_layers;li++){   /* a GGUF's routed experts: ggml blocks, three matrices */
+        if(!m->L[li].sparse) continue;
+        char nm[512]; snprintf(nm,sizeof(nm),"%smodel.layers.%d.block_sparse_moe.experts.0.w1.weight",m->pfx,li);
+        const st_tensor *t=st_find(&m->S,nm);
+        if(t&&st_is_ggml(t->dtype)){ expert_table_gguf(m); return; }
+        break;
+    }
     m->eref=calloc((size_t)c->n_layers*c->n_experts,sizeof(ERef));
     if(!m->eref){fprintf(stderr,"OOM expert table\n");exit(1);}
     const char *mat[3]={"w1","w2","w3"};
@@ -820,23 +1142,41 @@ static void model_init_range(Model *m, const char *snap, int layer_begin,
         fprintf(stderr,"invalid Kimi K3 layer range [%d,%d) for %d layers\n",
                 layer_begin,layer_end,c->n_layers); exit(1); }
     st_init_multi(&m->S,snap,getenv("K3_DIRS"));   /* K3_DIRS: extra shard dirs (multi-drive split) */
+    /* before expert_table_init: its st_no_readahead then reaches the copies too */
+    mirror_setup(&m->mir,&m->S,getenv("COLI_MODEL_MIRROR"),snap,"[K3 MIRROR]");
     m->pfx[0]=0;   /* probe a layer-0 tensor: embed/head live in one of the LAST shards */
     if(!st_has(&m->S,"model.layers.0.input_layernorm.weight")&&
        st_has(&m->S,"language_model.model.layers.0.input_layernorm.weight"))
         snprintf(m->pfx,sizeof(m->pfx),"language_model.");
     if((c->n_layers+c->res_bs-1)/c->res_bs+1>16){ fprintf(stderr,"attn_res: too many blocks\n"); exit(1); }
     g_bits_env = getenv("K3_BITS")!=NULL;
+#if defined(COLI_CUDA) && defined(COLI_VULKAN)
+    {   /* K3_CUDA's experts upload each routed expert's weights at every call: a decode step's
+         * MXFP4 expert of 7168 x 2048 took 2.46 ms on an RTX PRO 4000 (23.4 MB at 9.5 GB/s),
+         * where the Vulkan tier's resident ones take 72 us, and the dense matrices stay on the
+         * CPU there while Vulkan's chain runs them on the card. A build with both backends runs
+         * on Vulkan, the same card, when CUDA was asked for (K3_CUDA=1, which coli sets for
+         * COLI_CUDA=1) and neither COLI_VULKAN nor K3_VK was set (qwen38.c's way for a GGUF);
+         * COLI_VULKAN=0 keeps the CUDA path. */
+        const char *kc=getenv("K3_CUDA"), *vk=getenv("COLI_VULKAN"), *kv=getenv("K3_VK");
+        if(kc&&atoi(kc)&&!(vk&&*vk)&&!(kv&&*kv)){
+            setenv("COLI_VULKAN","1",1); setenv("K3_CUDA","0",1); setenv("COLI_CUDA","0",1);
+            fprintf(stderr,"[K3-CUDA] the CUDA path uploads every routed expert at every call: this run uses Vulkan, the same card "
+                           "(its expert tier and dense chain; COLI_VULKAN=0 keeps CUDA)\n");
+        }
+    }
+#endif
     g_k3_mmap = getenv("K3_MMAP")?atoi(getenv("K3_MMAP")):0;
     if(g_k3_mmap){
         int vk_requested=0, cuda_requested=0;
 #ifdef COLI_VULKAN
-        { const char *ev=getenv("K3_VK"); vk_requested=!ev||atoi(ev); }
+        vk_requested=k3_vk_requested();
 #endif
 #ifdef COLI_CUDA
         cuda_requested=getenv("K3_CUDA")&&atoi(getenv("K3_CUDA"));
 #endif
         if(!k3_mmap_backend_allowed(1,vk_requested,cuda_requested)){
-            fprintf(stderr,"K3_MMAP=1 is CPU-only; set K3_VK=0 and K3_CUDA=0 -- refusing before model load\n");
+            fprintf(stderr,"K3_MMAP=1 is CPU-only; unset COLI_VULKAN (or set K3_VK=0) and K3_CUDA=0 -- refusing before model load\n");
             exit(1);
         }
         fprintf(stderr,"[K3-MMAP] prepared tensor mapping enabled (CPU-only, no conversion fallback)\n");
@@ -892,7 +1232,12 @@ static void model_init_range(Model *m, const char *snap, int layer_begin,
         l->sparse=(i>=c->first_dense);
         l->in_ln  =f32_load(m,NM("model.layers.%d.input_layernorm.weight",i),c->hidden);
         l->post_ln=f32_load(m,NM("model.layers.%d.post_attention_layernorm.weight",i),c->hidden);
-        /* AttnRes score weight = res_norm.weight * res_proj.weight (elementwise) */
+        /* AttnRes score weight = res_norm.weight * res_proj.weight (elementwise); a GGUF has
+         * the product (res_score) */
+        if(k3_has(m,NM("model.layers.%d.self_attention_res_score.weight",i))){
+          l->attn_sw=f32_load(m,NM("model.layers.%d.self_attention_res_score.weight",i),c->hidden);
+          l->mlp_sw=f32_load(m,NM("model.layers.%d.mlp_res_score.weight",i),c->hidden);
+        } else
         { float *rn=f32_load(m,NM("model.layers.%d.self_attention_res_norm.weight",i),c->hidden);
           float *rp=f32_load(m,NM("model.layers.%d.self_attention_res_proj.weight",i),c->hidden);
           l->attn_sw=falloc(c->hidden); for(int d=0;d<c->hidden;d++) l->attn_sw[d]=rn[d]*rp[d];
@@ -916,6 +1261,12 @@ static void model_init_range(Model *m, const char *snap, int layer_begin,
             a->bp=f32_load(m,NM("model.layers.%d.self_attn.b_proj.weight",i),(int64_t)c->kda_heads*c->hidden);
             a->dt=f32_load(m,NM("model.layers.%d.self_attn.dt_bias",i),P);
             a->onw=f32_load(m,NM("model.layers.%d.self_attn.o_norm.weight",i),c->kda_hd);
+            if(k3_has(m,NM("model.layers.%d.self_attn.ssm_a",i))){   /* a GGUF's: -exp(A_log) a head */
+              float *sa=f32_load(m,NM("model.layers.%d.self_attn.ssm_a",i),c->kda_heads);
+              a->A=falloc(c->kda_heads);
+              for(int h=0;h<c->kda_heads;h++) a->A[h]=-sa[h];
+              free(sa);
+            } else
             { /* A_log in the checkpoint is [kda_hd] = per-head zero-padded */
               char an[512]; snprintf(an,sizeof(an),"%smodel.layers.%d.self_attn.A_log",m->pfx,i);
               st_tensor *t=st_find(&m->S,an); if(!t) st_die_missing(&m->S,an);
@@ -937,18 +1288,34 @@ static void model_init_range(Model *m, const char *snap, int layer_begin,
             w_load(m,&a->qa,NM("model.layers.%d.self_attn.q_a_proj.weight",i),c->q_lora,c->hidden,mbits);
             w_load(m,&a->qb,NM("model.layers.%d.self_attn.q_b_proj.weight",i),c->n_heads*c->qk_head,c->q_lora,mbits);
             w_load(m,&a->kva,NM("model.layers.%d.self_attn.kv_a_proj_with_mqa.weight",i),c->kv_lora+c->qk_rope,c->hidden,mbits);
+            if(k3_has(m,NM("model.layers.%d.self_attn.k_b.weight",i))){
+                /* a GGUF's: kv_b split per head, k_b transposed ([heads][kv_lora][qk_nope]) and
+                 * v_b ([heads][v_head][kv_lora]); back to kv_b's rows, a head's nope then v */
+                const int H=c->n_heads, Kl=c->kv_lora, Nn=c->qk_nope, Vh=c->v_head, R=Nn+Vh;
+                float *kb=f32_load(m,NM("model.layers.%d.self_attn.k_b.weight",i),(int64_t)H*Kl*Nn);
+                float *vb=f32_load(m,NM("model.layers.%d.self_attn.v_b.weight",i),(int64_t)H*Vh*Kl);
+                float *kv=falloc((int64_t)H*R*Kl);
+                for(int h=0;h<H;h++){
+                    for(int r=0;r<Nn;r++) for(int j=0;j<Kl;j++) kv[((int64_t)h*R+r)*Kl+j]=kb[((int64_t)h*Kl+j)*Nn+r];
+                    memcpy(kv+((int64_t)h*R+Nn)*Kl,vb+(int64_t)h*Vh*Kl,(size_t)Vh*Kl*sizeof(float));
+                }
+                free(kb); free(vb);
+                w_set_f32(&a->kvb,kv,H*R,Kl,mbits);
+            } else
             w_load(m,&a->kvb,NM("model.layers.%d.self_attn.kv_b_proj.weight",i),c->n_heads*(c->qk_nope+c->v_head),c->kv_lora,mbits);
             w_load(m,&a->o,NM("model.layers.%d.self_attn.o_proj.weight",i),c->hidden,c->n_heads*c->v_head,mbits);
             w_load(m,&a->g,NM("model.layers.%d.self_attn.g_proj.weight",i),c->n_heads*c->v_head,c->hidden,mbits);
             a->qa_ln =f32_load(m,NM("model.layers.%d.self_attn.q_a_layernorm.weight",i),c->q_lora);
             a->kva_ln=f32_load(m,NM("model.layers.%d.self_attn.kv_a_layernorm.weight",i),c->kv_lora);
-            /* DSA indexer weights – only for "full" layers (idx_type=1) */
-            if(c->index_hd > 0 && c->idx_type[i] && k3_dsa_indexer_on()){
-                w_load(m,&a->wk,NM("model.layers.%d.self_attn.w_k.weight",i),(int64_t)c->index_hd,c->hidden,mbits);
-                w_load(m,&a->wq,NM("model.layers.%d.self_attn.w_q.weight",i),(int64_t)c->index_hd,c->q_lora,mbits);
-                w_load(m,&a->wp,NM("model.layers.%d.self_attn.w_p.weight",i),(int64_t)c->index_hd,c->hidden,mbits);
-                a->knw=f32_load(m,NM("model.layers.%d.self_attn.kn_w",i),(int64_t)c->index_hd);
-                a->knb=f32_load(m,NM("model.layers.%d.self_attn.kn_b",i),(int64_t)c->index_hd);
+            /* the DSA indexer of K3.1's dsa_layers */
+            if(c->index_hd > 0 && c->idx_type[i]){
+                w_load(m,&a->wq,NM("model.layers.%d.self_attn.indexer.wq_b.weight",i),
+                       (int64_t)c->index_nh*c->index_hd,c->q_lora,mbits);
+                w_load(m,&a->wk,NM("model.layers.%d.self_attn.indexer.wk.weight",i),(int64_t)c->index_hd,c->hidden,mbits);
+                w_load(m,&a->wp,NM("model.layers.%d.self_attn.indexer.weights_proj.weight",i),
+                       (int64_t)c->index_nh,c->hidden,mbits);
+                a->knw=f32_load(m,NM("model.layers.%d.self_attn.indexer.k_norm.weight",i),(int64_t)c->index_hd);
+                a->knb=f32_load(m,NM("model.layers.%d.self_attn.indexer.k_norm.bias",i),(int64_t)c->index_hd);
             }
         }
         if(l->sparse){
@@ -973,6 +1340,8 @@ static void model_init_range(Model *m, const char *snap, int layer_begin,
     m->has_head = load_boundaries&&st_has(&m->S,nm);
     if(m->has_head){
         m->final_norm=f32_load(m,"model.norm.weight",c->hidden);
+        if(k3_has(m,"model.output_attn_res_score.weight")) m->out_sw=f32_load(m,"model.output_attn_res_score.weight",c->hidden);   /* a GGUF's product */
+        else
         { float *rn=f32_load(m,"model.output_attn_res_norm.weight",c->hidden);
           float *rp=f32_load(m,"model.output_attn_res_proj.weight",c->hidden);
           m->out_sw=falloc(c->hidden); for(int d=0;d<c->hidden;d++) m->out_sw[d]=rn[d]*rp[d];
@@ -983,44 +1352,27 @@ static void model_init_range(Model *m, const char *snap, int layer_begin,
         fprintf(stderr,"[K3-MMAP] %llu views, %.1f GB prepared weights/scales file-backed\n",
                 (unsigned long long)g_k3_mmap_views,g_k3_mmap_bytes/1e9);
 #ifdef COLI_VULKAN
-    { const char *ev=getenv("K3_VK");
-      if(!ev||atoi(ev)){
-        char sbuf[512]; const char *spv=k3_vk_spv(sbuf,sizeof(sbuf));
-        g_k3_vk=coli_vk_init(spv);
-        if(!g_k3_vk) fprintf(stderr,"[K3-VK] Vulkan unavailable (tried %s) — CPU only\n",spv);
-      }
-      if(g_k3_vk){
-        g_vk_gb=getenv("K3_VK_GB")?atof(getenv("K3_VK_GB")):0;
-        { const char *up=getenv("K3_VK_UP");
-          if(up&&!strcmp(up,"auto")){
-              g_vk_up_auto=1;             /* opt-in: measured budget below */
-              const char *fr=getenv("K3_VK_FILL_FRAC");
-              if(fr){ double f=atof(fr); if(f>0.0&&f<=1.0) g_vk_fill_frac=f; }
-          } else g_vk_upcap=up?atoi(up):8; }
-        g_vk_cap_now=g_vk_upcap;
-        g_vkexp_n=(int64_t)c->n_layers*c->n_experts;
-        g_vkexp=calloc((size_t)g_vkexp_n,sizeof(VkExp));
-        if(!g_vkexp) g_k3_vk=0;
-      }
-      if(g_k3_vk){
-        /* dense residency: shared experts first — they run every token and are
-         * the biggest always-on RAM-bandwidth slice that fits VRAM */
-        int nsh=0;
-        for(int i=0;i<c->n_layers&&!vk_budget_full();i++){
-            if(!m->L[i].sparse) continue;
-            Moe *sm2=&m->L[i].moe;
-            nsh+=w_vk_upload(&sm2->sh_gate)+w_vk_upload(&sm2->sh_up)+w_vk_upload(&sm2->sh_down);
-        }
-        double used=0,budget=0; coli_vk_mem_budget(&used,&budget);
-                char vk_cap_str[16]; snprintf(vk_cap_str,sizeof vk_cap_str,"%d",g_vk_upcap);
-        fprintf(stderr,"[K3-VK] resident: %d shared-expert mats (%.1f/%.1f GB); routed MXFP4 tier fills at decode (K3_VK_UP=%s/step, cap %s)\n",
-                nsh,used,budget,g_vk_up_auto?"auto":vk_cap_str,g_vk_gb>0?"K3_VK_GB":"driver budget");
-      }
-    }
+    /* COLI_VULKAN=1 (K3_VK=1 alike): the device opens once the weights are in RAM,
+     * a missing one costing a line and nothing else. Whether the routed-expert tier
+     * will run decides where the dense matrices go by default; the tier starts in
+     * main (k3_vk_tier_start), after the expert history is read, and the shared
+     * experts follow it there. A CUDA tier (K3_CUDA=1) wins over this one. */
+    if(k3_vk_requested()){
+        k3_vk_aliases();
+        int any_sparse=0, cuda_on=0;
+        for(int i=0;i<c->n_layers;i++) any_sparse|=m->L[i].sparse;
+#ifdef COLI_CUDA
+        cuda_on=g_k3_cuda;
+#endif
+        g_k3_vk=coli_vk_init_env_tier("kimi_k3",vkt_wanted()&&any_sparse&&!cuda_on);
+        k3_dho_decide(m,vkt_wanted()&&any_sparse&&!cuda_on,cuda_on);   /* COLI_VK_DENSE_HOST, before the cache is sized */
+    } else if(!(getenv("K3_VK")&&*getenv("K3_VK"))) coli_vk_say_unused("kimi_k3");   /* #2289 (K3_VK=0 closes it on purpose) */
 #endif
 #ifdef COLI_METAL
     { const char *ev=getenv("K3_METAL");
-      if(ev&&atoi(ev)){
+      if(ev&&atoi(ev)&&g_k3_mux_slots>1)
+        fprintf(stderr,"[K3-METAL] KV_SLOTS=%d: Metal keeps one conversation's KDA state; CPU only\n",g_k3_mux_slots);
+      else if(ev&&atoi(ev)){
         fprintf(stderr,"[K3-METAL] attempting init (K3_METAL=%s)\n", ev);
         g_k3_metal=coli_metal_init();
         if(!g_k3_metal) fprintf(stderr,"[K3-METAL] FAILED — CPU only\n");
@@ -1070,6 +1422,16 @@ static void model_init_range(Model *m, const char *snap, int layer_begin,
     {
         double resident = rss_gb();
         double avail_now = k3_mem_avail();
+#ifdef COLI_VULKAN
+        double resident_host = resident, avail_host = avail_now;   /* with the host copies in */
+        /* the dense weights on the device only: their host copies go once the device has
+         * them (k3_vk_tier_start); on a discrete GPU that RAM comes back to the machine,
+         * on one that shares it the device copy takes it */
+        if(g_k3_dho){
+            resident -= g_k3_dho_bytes/1e9;
+            if(!coli_vk_device_shares_ram()) avail_now += g_k3_dho_bytes/1e9;
+        }
+#endif
         double ram_env = getenv("RAM_GB") ? atof(getenv("RAM_GB")) : 0.0;
         /* Explicit --ram is a ceiling on the WHOLE process. Absent, take 88% of
          * what the OS still offers and add what we already hold -- the same
@@ -1092,11 +1454,22 @@ static void model_init_range(Model *m, const char *snap, int layer_begin,
          * slots now: RAM_GB is a whole-process ceiling even for opt-in memory. */
         double ckpt_gb = k3_ckpt_reserve_gb(m,g_k3_ckpt_slots);
         double reserve = 2.5 + 1.2 + kv_gb + ckpt_gb;
+        g_k3_ram_later = (kv_gb + ckpt_gb) * 1e9;   /* allocated once it serves: the tier's host pool leaves it (#2314) */
         double for_experts = 0.0;
 
         double slot_gb = (double)m->e_slot/1e9;
         int cap_fit = k3_cap_for_ram(budget, resident, reserve, slot_gb,
                                      nmoe, cap, c->n_experts, &for_experts);
+#ifdef COLI_VULKAN
+        if(g_k3_dho){   /* the same plan with the host copies kept, for the line */
+            double fe_host = 0.0, budget_host = ram_env > 0 ? ram_env : resident_host + avail_host*0.88;
+            int fit_host = k3_cap_for_ram(budget_host, resident_host, reserve, slot_gb, nmoe, cap, c->n_experts, &fe_host);
+            int cap_dev = cap_fit < cap ? (cap_fit > 0 ? cap_fit : 1) : cap, cap_host = fit_host < cap ? (fit_host > 0 ? fit_host : 1) : cap;
+            fprintf(stderr,"[K3] dense weights on the device only: %.4f GB of host copies out of the resident %.4f GB "
+                "(reserve %.4f GB): %.4f GB for experts instead of %.4f, expert cache %d/layer instead of %d\n",
+                g_k3_dho_bytes/1e9, resident_host, reserve, for_experts, fe_host, cap_dev, cap_host);
+        }
+#endif
 
         if(cap_fit < cap){
             /* Name every term. The user's number is not being ignored, it is
@@ -1250,9 +1623,12 @@ static void kda_forward(Model *m, Layer *l, int li, const float *x, int C, float
         fflush(stderr); } }
     w_matmul(q,x,&a->q,C); w_matmul(k,x,&a->k,C); w_matmul(v,x,&a->v,C);
     w_matmul(gp,x,&a->g,C);
-    k3_matmul_f32((void*)&a->metal_fa, t1, x, a->fa, C, c->hidden, c->kda_hd);
-    k3_matmul_f32((void*)&a->metal_fb, graw, t1, a->fb, C, c->kda_hd, P);
-    k3_matmul_f32((void*)&a->metal_bp, braw, x, a->bp, C, c->hidden, H);
+    if(!K3_F32_DEV(a->vk_fa,t1,x,C,c->hidden,c->kda_hd)){
+        K3_F32_NEED(a->fa); k3_matmul_f32((void*)&a->metal_fa, t1, x, a->fa, C, c->hidden, c->kda_hd); }
+    if(!K3_F32_DEV(a->vk_fb,graw,t1,C,c->kda_hd,P)){
+        K3_F32_NEED(a->fb); k3_matmul_f32((void*)&a->metal_fb, graw, t1, a->fb, C, c->kda_hd, P); }
+    if(!K3_F32_DEV(a->vk_bp,braw,x,C,c->hidden,H)){
+        K3_F32_NEED(a->bp); k3_matmul_f32((void*)&a->metal_bp, braw, x, a->bp, C, c->hidden, H); }
     float qscale=1.f/sqrtf((float)hd);
     for(int t=0;t<C;t++){
         float *qt=q+(int64_t)t*P, *kt=k+(int64_t)t*P, *tv=v+(int64_t)t*P;
@@ -1314,7 +1690,8 @@ static void kda_forward(Model *m, Layer *l, int li, const float *x, int C, float
         }
 #endif
         {
-            float *wins_cpu[3]={m->cwq[li],m->cwk[li],m->cwv[li]};
+            const K3Seq *rq=m->mux_rows?m->mux_rows[t].seq:NULL;   /* a multiplexed step: the row's own */
+            float *wins_cpu[3]={rq?rq->cwq[li]:m->cwq[li],rq?rq->cwk[li]:m->cwk[li],rq?rq->cwv[li]:m->cwv[li]};
             float *vecs_cpu[3]={qt,kt,tv}; float *taps_cpu[3]={a->conv_q,a->conv_k,a->conv_v};
             for(int w2=0;w2<3;w2++){
                 float *win=wins_cpu[w2], *vec=vecs_cpu[w2]; const float *cw=taps_cpu[w2];
@@ -1344,7 +1721,7 @@ static void kda_forward(Model *m, Layer *l, int li, const float *x, int C, float
                 alpha[i]=expf(c->gate_lb*sigmoidf_(a->A[h]*z));
             }
             float beta=sigmoidf_(bt[h]);
-            float *S=m->kstate[li]+(int64_t)h*hd*hd;
+            float *S=(m->mux_rows?m->mux_rows[t].seq->kstate[li]:m->kstate[li])+(int64_t)h*hd*hd;
             memset(kS,0,sizeof(kS));
 #ifdef __AVX2__
             if(!(hd&7)){
@@ -1442,46 +1819,77 @@ static void kda_forward(Model *m, Layer *l, int li, const float *x, int C, float
      * and at row 0 instead of row pos_base — so on Metal the host cache was never populated
      * and attention read garbage, collapsing decode after a few tokens. This write is a
      * trivial rmsnorm+copy per row (negligible vs MoE), so CPU is the correct home for it. */
+    const K3Row *mr = m->mux_rows;   /* a multiplexed step: each row's own caches and position */
     for (int t = 0; t < C; t++) {
-        float *Lrow = m->Lc[li] + (int64_t)(pos0 + t) * kvl,
-              *Rrow = m->Rc[li] + (int64_t)(pos0 + t) * qr;
+        int pt = mr ? mr[t].pos : pos0 + t;
+        float *Lrow = (mr ? mr[t].seq->Lc[li] : m->Lc[li]) + (int64_t)pt * kvl,
+              *Rrow = (mr ? mr[t].seq->Rc[li] : m->Rc[li]) + (int64_t)pt * qr;
         const float *cv = ckv + (int64_t)t * (kvl + qr);
         rmsnorm_(Lrow, cv, a->kva_ln, kvl, c->eps);
         memcpy(Rrow, cv + kvl, qr * sizeof(float));
     }
-    /* DSA indexer: prefill — write K portion for full layers */
-    if(c->index_hd > 0 && c->idx_type[li] && k3_dsa_indexer_on()){
+    /* DSA (K3.1): the chunk's indexer keys into Ic, in one call ([C, index_hd] from [C, hidden],
+     * rows contiguous in Ic; every kernel computes a row as the one-row call does), then each
+     * row's LayerNorm */
+    const int dsa = c->index_hd > 0 && c->idx_type[li];
+    const int64_t IQ = (int64_t)c->index_nh * c->index_hd;
+    if(dsa){
+        float *ikb = mr ? falloc((int64_t)C * c->index_hd) : a->Ic + (int64_t)pos0 * c->index_hd;
+        w_matmul(ikb, x, &a->wk, C);
         for(int t=0;t<C;t++){
-            float *ikd = a->Ic + (int64_t)(pos0+t) * c->index_hd;
-            const float *xt = x + (int64_t)t * c->hidden;
-            w_matmul(ikd, xt, &a->wk, 1);                        /* [index_hd] from [hidden] */
-            rmsnorm_(ikd, ikd, a->knw, c->index_hd, c->eps);
-            if(c->qk_rope > 0)
-                dsa_rope(ikd, pos0+t, c->qk_rope, c->theta);   /* in-place on first qk_rope dims */
+            int pt = mr ? mr[t].pos : pos0 + t;
+            float *ikd = mr ? mr[t].seq->Ic[li] + (int64_t)pt * c->index_hd : a->Ic + (int64_t)pt * c->index_hd;
+            if (mr) memcpy(ikd, ikb + (int64_t)t * c->index_hd, (size_t)c->index_hd * sizeof(float));
+            layernorm_(ikd, a->knw, a->knb, c->index_hd, 1e-6f);
+        }
+        if (mr) free(ikb);
+    }
+    /* the rows whose context passes index_topk attend to the positions the indexer picks
+     * (dsa_select); the others, and every row of a K3, to all of theirs */
+    float *iq=NULL, *iw=NULL, *isc=NULL, *itmp=NULL; int *isel=NULL;
+    if(dsa){
+        int maxnt=0;
+        for(int tt=0;tt<C;tt++){ int nt=(mr?mr[tt].pos:pos0+tt)+1; if(nt>maxnt) maxnt=nt; }
+        if(maxnt > c->index_topk){
+            iq=falloc((int64_t)C*IQ); iw=falloc((int64_t)C*c->index_nh);
+            w_matmul(iq,qa,&a->wq,C); w_matmul(iw,x,&a->wp,C);
+            isc=falloc(maxnt); itmp=falloc(maxnt); isel=malloc((size_t)c->index_topk*sizeof(int));
+            if(!isel){ fprintf(stderr,"OOM dsa selection\n"); exit(1); }
         }
     }
     w_matmul(gv,x,&a->g,C);
+#ifdef COLI_VULKAN
+    if(a->kvb.vk_gone) k3_w_reload(&a->kvb);   /* its rows are read on the CPU below */
+#endif
     for(int tt=0;tt<C;tt++){
-        int nt=pos0+tt+1;
+        int nt=(mr?mr[tt].pos:pos0+tt)+1;
+        const float *Lc_=mr?mr[tt].seq->Lc[li]:m->Lc[li], *Rc_=mr?mr[tt].seq->Rc[li]:m->Rc[li];
         const float *qvt=qv+(int64_t)tt*H*qh, *gvt=gv+(int64_t)tt*H*vh;
         float *ctxt=ctx+(int64_t)tt*H*vh;
+        const int *sel=NULL; int ns=nt;          /* the positions it attends to: sel[0..ns), or 0..nt */
+        if(isel && nt > c->index_topk){
+            ns=dsa_select(isel,c->index_topk,iq+(int64_t)tt*IQ,iw+(int64_t)tt*c->index_nh,
+                          mr?mr[tt].seq->Ic[li]:a->Ic,c->index_nh,c->index_hd,nt,isc,itmp);
+            sel=isel;
+        }
         #pragma omp parallel for schedule(static)
         for(int h=0;h<H;h++){
             const float *qp=qvt+(int64_t)h*qh, *qrp=qp+c->qk_nope;
             int rbase=h*(c->qk_nope+vh);
             float qabs[4096]; memset(qabs,0,kvl*sizeof(float));
             for(int d=0;d<c->qk_nope;d++) w_addrow(&a->kvb,rbase+d,qp[d],qabs);
-            float *sc=falloc(nt);
-            for(int t=0;t<nt;t++){
-                const float *Lt=m->Lc[li]+(int64_t)t*kvl, *Rt=m->Rc[li]+(int64_t)t*qr;
+            float *sc=falloc(ns);
+            for(int j=0;j<ns;j++){
+                const int t=sel?sel[j]:j;
+                const float *Lt=Lc_+(int64_t)t*kvl, *Rt=Rc_+(int64_t)t*qr;
                 float s2=0; for(int i=0;i<kvl;i++) s2+=qabs[i]*Lt[i];
                 for(int i=0;i<qr;i++) s2+=qrp[i]*Rt[i];
-                sc[t]=s2*c->attn_scale;
+                sc[j]=s2*c->attn_scale;
             }
-            softmax_(sc,nt);
+            softmax_(sc,ns);
             float clat[4096]; memset(clat,0,kvl*sizeof(float));
-            for(int t=0;t<nt;t++){
-                const float *Lt=m->Lc[li]+(int64_t)t*kvl; float s2=sc[t];
+            for(int j=0;j<ns;j++){
+                const float *Lt=Lc_+(int64_t)(sel?sel[j]:j)*kvl; float s2=sc[j];
                 for(int i=0;i<kvl;i++) clat[i]+=s2*Lt[i];
             }
             free(sc);
@@ -1492,6 +1900,7 @@ static void kda_forward(Model *m, Layer *l, int li, const float *x, int C, float
     }
     w_matmul(out,ctx,&a->o,C);
     free(qa);free(qv);free(ckv);free(gv);free(ctx);
+    free(iq);free(iw);free(isc);free(itmp);free(isel);
 }
 
 /* ---------- routed experts: LRU + pread from the shards ----------
@@ -1563,7 +1972,19 @@ static void cache_promote(Model *m,int li,Slot *dst,Slot *loaded){
     dst->used=++m->clock;
     cache_index(m,li,dst);
 }
-static void expert_read(Model *m, int li, int eid, Slot *s){
+/* The drive that reads an expert: rep, when every tensor of the expert is on
+ * that copy, else the primary. An expert is one read, so a partial copy never
+ * serves half of it. */
+static int k3_expert_rep(Model *m, const ERef *er, int rep){
+    if(rep<=0) return 0;
+    const int n=m->gx?3:(er->contig?1:6);
+    for(int k=0;k<n;k++) if(er->fd[k]<0||st_fd_rep(&m->S,er->fd[k],rep)<0) return 0;
+    return rep;
+}
+/* rep: the drive to read from (0 = the primary, mirror_policy.h). st_fd_rep and
+ * st_direct_fd_rep give the primary's own descriptors for drive 0, so without a
+ * mirror this read is the same as before. */
+static void expert_read_rep(Model *m, int li, int eid, Slot *s, int rep){
     if(!s->base){
         if(posix_memalign((void**)&s->base,4096,(size_t)m->e_slot+8192)){
             fprintf(stderr,"OOM expert slot\n"); exit(1); }
@@ -1571,8 +1992,18 @@ static void expert_read(Model *m, int li, int eid, Slot *s){
     ERef *er=&m->eref[(int64_t)li*m->c.n_experts+eid];
     int64_t sizes[6]={m->e_w1p,m->e_w1s,m->e_w2p,m->e_w2s,m->e_w1p,m->e_w1s};
     if(er->fd[0]<0){ fprintf(stderr,"[K3] expert L%d E%d missing on disk\n",li,eid); exit(1); }
+    rep=k3_expert_rep(m,er,rep);
+    s->li=li;
+    if(m->gx){   /* a GGUF's: w1, w3 and w2 from their three tensors, one after the other */
+        uint8_t *dst=s->base;
+        for(int k=0;k<3;k++){ st_pread_full(st_fd_rep(&m->S,er->fd[k],rep),dst,m->gx_len[3*li+k],er->off[k],"pread expert"); dst+=m->gx_len[3*li+k]; }
+        mirror_count(&m->mir,rep,(int64_t)(dst-s->base));
+        s->buf=s->base; s->eid=eid;
+        return;
+    }
     if(er->contig){
-        int dfd = g_k3_direct ? st_direct_fd(&m->S,er->fd[0]) : -1;
+        int bfd = st_fd_rep(&m->S,er->fd[0],rep);
+        int dfd = g_k3_direct ? st_direct_fd_rep(&m->S,er->fd[0],rep) : -1;
         if(dfd>=0){
             /* aligned window read; sub-4K head/tail slack handled explicitly.
              * The tail past the last aligned block (or past EOF) is fetched
@@ -1584,22 +2015,48 @@ static void expert_read(Model *m, int li, int eid, Slot *s){
             if(fstat(dfd,&sb)==0 && a0+dlen>sb.st_size) dlen=(sb.st_size-a0)&~4095LL;
             if(dlen>0) st_pread_full(dfd,s->base,dlen,a0,"pread expert direct");
             if(dlen<want)
-                st_pread_full(er->fd[0],s->base+dlen,want-dlen,a0+dlen,"pread expert tail");
+                st_pread_full(bfd,s->base+dlen,want-dlen,a0+dlen,"pread expert tail");
             s->buf=s->base+pad;
         } else {
-            st_pread_full(er->fd[0],s->base,m->e_slot,er->off[0],"pread expert");
+            st_pread_full(bfd,s->base,m->e_slot,er->off[0],"pread expert");
             s->buf=s->base;
         }
     } else {
         uint8_t *dst=s->base;
         for(int k=0;k<6;k++){
             if(er->fd[k]<0){ fprintf(stderr,"[K3] expert L%d E%d tensor %d missing on disk\n",li,eid,k); exit(1); }
-            st_pread_full(er->fd[k],dst,sizes[k],er->off[k],"pread expert");
+            st_pread_full(st_fd_rep(&m->S,er->fd[k],rep),dst,sizes[k],er->off[k],"pread expert");
             dst+=sizes[k];
         }
         s->buf=s->base;
     }
+    mirror_count(&m->mir,rep,m->e_slot);
     s->eid=eid;
+}
+/* A read on its own (the history's pins, the tier's warm start): the expert's
+ * fixed drive. */
+static void expert_read(Model *m, int li, int eid, Slot *s){
+    expert_read_rep(m,li,eid,s,mirror_hash(&m->mir,li,eid));
+}
+/* The drive of read q of a batch whose first round-robin slot is `first`
+ * (mirror_take). O_DIRECT reads take turns over the drives, so every drive
+ * carries its share of the batch. Buffered reads keep the expert's fixed
+ * drive: the WILLNEED hint before them went there, and the page cache then
+ * holds one copy of the expert. */
+static int k3_batch_rep(Model *m, int li, int eid, uint64_t first, int q){
+    return g_k3_direct ? mirror_pick(&m->mir,first,q) : mirror_hash(&m->mir,li,eid);
+}
+/* WILLNEED for a buffered read, on the drive that read takes (k3_batch_rep) */
+static void k3_expert_hint(Model *m, int li, int eid){
+    ERef *er=&m->eref[(int64_t)li*m->c.n_experts+eid];
+    int64_t sizes[6]={m->e_w1p,m->e_w1s,m->e_w2p,m->e_w2s,m->e_w1p,m->e_w1s};
+    const int rep=k3_expert_rep(m,er,mirror_hash(&m->mir,li,eid));
+    const int n=m->gx?3:(er->contig?1:6);
+    for(int k=0;k<n;k++){
+        if(er->fd[k]<0) continue;
+        int64_t len=m->gx?m->gx_len[3*li+k]:(er->contig?m->e_slot:sizes[k]);
+        posix_fadvise(st_fd_rep(&m->S,er->fd[k],rep),er->off[k],len,POSIX_FADV_WILLNEED);
+    }
 }
 
 static inline float situf_(float g, float u, float b1, float b2){
@@ -1607,35 +2064,30 @@ static inline float situf_(float g, float u, float b1, float b2){
 }
 
 #ifdef COLI_CUDA
-/* CUDA apply for one expert, decode only (S==1).
- *
- * Same shape as the Vulkan path below and the CPU expert_apply above -- w1/w3,
- * SiTU-GLU on the host, then w2 down -- but stateless: the routed tier streams,
- * so there is nothing resident to keep a device handle for. Weights ride up
- * with the call.
- *
- * Returns 0 with u untouched on ANY failure, so the caller falls through to the
- * disk+CPU path exactly as it does when Vulkan declines. That is the contract
- * vLLM's MXFP4 backends use too -- FlashInfer/AITER when they can, an emulation
- * path when they cannot -- and it is what makes the fast path safe to attempt
- * unconditionally. */
+/* Keep SiTU-GLU and intermediate activations on the GPU when supported.
+ * Older DLLs lack the optional fused entry point, so retain the three-matmul
+ * path as fallback. Accumulate into u only after a complete expert succeeds. */
 static int cuda_expert_apply(Model *m, const uint8_t *w1p, const uint8_t *w1s,
                              const uint8_t *w2p, const uint8_t *w2s,
                              const uint8_t *w3p, const uint8_t *w3s,
                              const float *z, float wk,
                              float *u, float *gate, float *up, float *hz){
     Cfg *c=&m->c;
-    if(!coli_cuda_matmul_mxfp4(gate,z,w1p,w1s,1,c->latent,c->moe_inter)) return 0;
-    if(!coli_cuda_matmul_mxfp4(up,  z,w3p,w3s,1,c->latent,c->moe_inter)) return 0;
-    for(int i=0;i<c->moe_inter;i++) gate[i]=situf_(gate[i],up[i],c->situ_b1,c->situ_b2);
-    if(!coli_cuda_matmul_mxfp4(hz,gate,w2p,w2s,1,c->moe_inter,c->latent)) return 0;
+    if(!coli_cuda_expert_mxfp4(hz,z,w1p,w1s,w3p,w3s,w2p,w2s,
+                              1,c->latent,c->moe_inter,c->situ_b1,c->situ_b2)) {
+        if(!coli_cuda_matmul_mxfp4(gate,z,w1p,w1s,1,c->latent,c->moe_inter)) return 0;
+        if(!coli_cuda_matmul_mxfp4(up,  z,w3p,w3s,1,c->latent,c->moe_inter)) return 0;
+        for(int i=0;i<c->moe_inter;i++) gate[i]=situf_(gate[i],up[i],c->situ_b1,c->situ_b2);
+        if(!coli_cuda_matmul_mxfp4(hz,gate,w2p,w2s,1,c->moe_inter,c->latent)) return 0;
+    }
     for(int i=0;i<c->latent;i++) u[i]+=wk*hz[i];
     return 1;
 }
 #endif
 
 /* u += wk * E(z) for one loaded expert slot (SiTU-GLU in the latent).
- * gate/up are [moe_inter] scratch, hz is [latent] scratch.
+ * gate/up are [moe_inter] scratch, hz is [latent] scratch. u == NULL (the
+ * Vulkan tier's steps): E(z) is left in hz, for the caller to add in order.
  * zq/zsc: riga di z già quantizzata a livello layer da mxfp4_qx (NULL = come
  * prima, quantizza in-chiamata). Gate e up la condividono; il down riquantizza
  * comunque il proprio input per-expert (gate), oggi però in scratch, non malloc.
@@ -1645,12 +2097,26 @@ static void expert_apply(Model *m, Slot *s, const float *z, float wk,
                          float *u, float *gate, float *up, float *hz,
                          const int8_t *zq, const float *zsc){
     Cfg *c=&m->c;
+    if(m->gx){   /* a GGUF's: the blocks through ggml_quants.h's kernels, SiTU between */
+        const int li=s->li; const int64_t l1=m->gx_len[3*li], l3=m->gx_len[3*li+1];
+        ColiTensorView w1={0}, w3={0}, w2={0};
+        w1.format=w3.format=w2.format=COLI_TENSOR_GGML;
+        w1.data=s->buf; w3.data=s->buf+l1; w2.data=s->buf+l1+l3;
+        w1.rows=w3.rows=c->moe_inter; w1.columns=w3.columns=c->latent; w2.rows=c->latent; w2.columns=c->moe_inter;
+        w1.block_columns=(uint32_t)m->gx_t[3*li]; w3.block_columns=(uint32_t)m->gx_t[3*li+1]; w2.block_columns=(uint32_t)m->gx_t[3*li+2];
+        if(coli_ggml_matmul2(gate,&w1,up,&w3,z,1)){ fprintf(stderr,"[K3] expert L%d: a ggml matmul failed\n",li); exit(1); }
+        for(int i=0;i<c->moe_inter;i++) gate[i]=situf_(gate[i],up[i],c->situ_b1,c->situ_b2);
+        if(coli_ggml_matmul(hz,&w2,gate,1)){ fprintf(stderr,"[K3] expert L%d: a ggml matmul failed\n",li); exit(1); }
+        if(u) for(int i=0;i<c->latent;i++) u[i]+=wk*hz[i];
+        (void)zq; (void)zsc;
+        return;
+    }
     uint8_t *w1p=s->buf, *w1s=w1p+m->e_w1p, *w2p=w1s+m->e_w1s, *w2s=w2p+m->e_w2p,
             *w3p=w2s+m->e_w2s, *w3s=w3p+m->e_w1p;
 #ifdef COLI_CUDA
     /* Opt-in (K3_CUDA=1), decode only: at S>1 the CPU kernels amortise across
      * the batch and the per-call upload would not pay for itself. */
-    if(g_k3_cuda && cuda_expert_apply(m,w1p,w1s,w2p,w2s,w3p,w3s,z,wk,u,gate,up,hz)) return;
+    if(g_k3_cuda && u && cuda_expert_apply(m,w1p,w1s,w2p,w2s,w3p,w3s,z,wk,u,gate,up,hz)) return;   /* MXFP4 only: a GGUF returned above */
 #endif
     void (*mm)(float*,const float*,const uint8_t*,const uint8_t*,int,int,int)
         = g_k3_idot ? matmul_mxfp4_i8 : matmul_mxfp4;
@@ -1663,61 +2129,21 @@ static void expert_apply(Model *m, Slot *s, const float *z, float wk,
     }
     for(int i=0;i<c->moe_inter;i++) gate[i]=situf_(gate[i],up[i],c->situ_b1,c->situ_b2);
     mm(hz,gate,w2p,w2s,1,c->moe_inter,c->latent);
-    for(int i=0;i<c->latent;i++) u[i]+=wk*hz[i];
+    if(u) for(int i=0;i<c->latent;i++) u[i]+=wk*hz[i];
 }
 
-#ifdef COLI_VULKAN
-/* GPU apply for a tier-resident expert (decode, S==1): w1/w3 in one paired
- * submit, SiTU-GLU on CPU, w2 down. Returns 0 untouched on any failure so
- * the caller can run the normal disk+CPU path. */
-static int vk_expert_apply(Model *m, int li, int eid, const float *z, float wk,
-                           float *u, float *gate, float *up, float *hz){
-    Cfg *c=&m->c;
-    VkExp *v=&g_vkexp[(int64_t)li*c->n_experts+eid];
-    if(!v->w1||!v->w2||!v->w3) return 0;
-    if(!coli_vk_matmul_pair((ColiVkTensor**)&v->w1,gate,NULL,NULL,c->moe_inter,
-                            (ColiVkTensor**)&v->w3,up,NULL,NULL,c->moe_inter,
-                            7,z,1,c->latent,32)) return 0;
-    for(int i=0;i<c->moe_inter;i++) gate[i]=situf_(gate[i],up[i],c->situ_b1,c->situ_b2);
-    if(!coli_vk_matmul((ColiVkTensor**)&v->w2,hz,gate,NULL,NULL,7,1,c->moe_inter,c->latent,32))
-        return 0;
-    for(int i=0;i<c->latent;i++) u[i]+=wk*hz[i];
-    g_vk_hit++;
-    return 1;
-}
-/* Fill the tier from a freshly-read RAM slot (main thread only). The ue8m0
- * exponents expand to f32 group scales at upload (the shader is float-only). */
-static void vk_expert_try_upload(Model *m, int li, int eid, Slot *s){
-    if(!g_k3_vk||g_vk_full||g_vk_up_left<=0) return;
-    VkExp *v=&g_vkexp[(int64_t)li*m->c.n_experts+eid];
-    if(v->w1) return;
-    if(vk_budget_full()){ g_vk_full=1;
-        fprintf(stderr,"[K3-VK] expert tier full: %ld experts resident\n",g_vk_res);
-        return; }
-    uint8_t *w1p=s->buf, *w1s=w1p+m->e_w1p, *w2p=w1s+m->e_w1s, *w2s=w2p+m->e_w2p,
-            *w3p=w2s+m->e_w2s, *w3s=w3p+m->e_w1p;
-    double up_t0=now_s();                 /* whole upload incl. scale expand */
-    int LT=m->c.latent, MI=m->c.moe_inter;
-    int64_t n1=m->e_w1s, n2=m->e_w2s;          /* scale counts = scale bytes (u8) */
-    float *sc=falloc(n1>n2?n1:n2);
-    int ok=1;
-    for(int64_t i=0;i<n1;i++) sc[i]=mx4_scale(w1s[i]);
-    ok=ok&&coli_vk_tensor_ensure((ColiVkTensor**)&v->w1,w1p,sc,7,LT,MI,32);
-    if(ok){ for(int64_t i=0;i<n2;i++) sc[i]=mx4_scale(w2s[i]);
-        ok=ok&&coli_vk_tensor_ensure((ColiVkTensor**)&v->w2,w2p,sc,7,MI,LT,32); }
-    if(ok){ for(int64_t i=0;i<n1;i++) sc[i]=mx4_scale(w3s[i]);
-        ok=ok&&coli_vk_tensor_ensure((ColiVkTensor**)&v->w3,w3p,sc,7,LT,MI,32); }
-    free(sc);
-    if(!ok){
-        if(v->w1){ coli_vk_tensor_free(v->w1); v->w1=NULL; }
-        if(v->w2){ coli_vk_tensor_free(v->w2); v->w2=NULL; }
-        if(v->w3){ coli_vk_tensor_free(v->w3); v->w3=NULL; }
-        g_vk_full=1;
-        fprintf(stderr,"[K3-VK] expert tier full: %ld experts resident\n",g_vk_res);
-        return;
+#if defined(COLI_VULKAN) || defined(COLI_CUDA)
+/* An expert's bytes as the shared Vulkan tier reads them: gate w1, up w3, down
+ * w2, each e2m1 pairs with one ue8m0 byte per 32 columns, as the shards hold
+ * them (b = Slot.buf: w1, w1 scales, w2, w2 scales, w3, w3 scales). */
+static VktExpertSrc k3_vk_src(const Model *m, int li, const uint8_t *b){
+    if(m->gx){   /* a GGUF's: the file's blocks, the scales in them */
+        const int64_t l1=m->gx_len[3*li], l3=m->gx_len[3*li+1];
+        return (VktExpertSrc){b,b+l1,b+l1+l3,NULL,NULL,NULL};
     }
-    g_vk_res++; g_vk_up_left--;
-    g_vk_upload_ema=coli_v4_hybrid_ema(g_vk_upload_ema,now_s()-up_t0);
+    const uint8_t *w1p=b, *w1s=w1p+m->e_w1p, *w2p=w1s+m->e_w1s, *w2s=w2p+m->e_w2p,
+                  *w3p=w2s+m->e_w2s, *w3s=w3p+m->e_w1p;
+    return (VktExpertSrc){w1p,w3p,w2p,w1s,w3s,w2s};
 }
 #endif
 
@@ -1727,7 +2153,7 @@ static void vk_expert_try_upload(Model *m, int li, int eid, Slot *s){
  * One batch in flight at a time (the submitter consumes every job before the
  * next submit), so the flags need no generation counter. */
 #define LP_MAX 64
-typedef struct { int li, eid; Slot *s; } LJob;
+typedef struct { int li, eid; Slot *s; int rep; } LJob;   /* rep: the drive (k3_batch_rep) */
 static struct {
     pthread_t th[16]; int nth, started;
     pthread_mutex_t mx; pthread_cond_t cv;
@@ -1747,7 +2173,7 @@ static void *lp_main(void *arg){
         pthread_mutex_unlock(&g_lp.mx);
         if(idx>=g_lp.count) continue;
         LJob *j=&g_lp.job[idx];
-        expert_read(g_lp.m,j->li,j->eid,j->s);
+        expert_read_rep(g_lp.m,j->li,j->eid,j->s,j->rep);
         atomic_store_explicit(&g_lp.ready[idx],1,memory_order_release);
     }
     return NULL;
@@ -1779,12 +2205,16 @@ static void lp_submit(Model *m, int n){
  * experts, expert j applied to pcnt[j] positions (poslist/wlist rows starting
  * at pfirst[j]). Loads run in blocks of <=LP_MAX working-set slots, pipelined
  * with compute under K3_PIPE (expert j's matmuls overlap expert j+1's read),
- * else all-parallel up front. Z/U are [C, stride] position-major. */
+ * else all-parallel up front. Z/U are [C, stride] position-major.
+ * R != NULL (the Vulkan tier's steps): nothing is added to U; the output of
+ * list entry i is written to row rslot[i] of R instead, unweighted, so the
+ * caller can add the CPU's and the device's experts in one order. */
 static void experts_apply_union(Model *m, int li, int nu, const int *uids,
                                 const int *pfirst, const int *pcnt,
                                 const int *poslist, const float *wlist,
                                 const float *Z, int stride, float *U,
-                                float *gate, float *up, float *hz){
+                                float *gate, float *up, float *hz,
+                                float *R, const int *rslot){
     /* Quantizzazione sollevata a livello layer (specchia colibri.c #1071):
      * ogni riga di Z veniva riquantizzata 2x per OGNI expert che la consuma
      * (gate+up dentro matmul_mxfp4_i8, con un malloc/free a chiamata) — con
@@ -1816,16 +2246,21 @@ static void experts_apply_union(Model *m, int li, int nu, const int *uids,
             if(!use[j]){ m->miss++; use[j]=&m->ws[nmiss]; qof[j]=nmiss; missk[nmiss++]=j; }
         }
         if(nmiss){
+            const uint64_t first=mirror_take(&m->mir,nmiss);
             if(g_k3_pipe && !g_lp.started) lp_start();
             if(g_k3_pipe){
                 for(int q=0;q<nmiss;q++){
                     g_lp.job[q].li=li; g_lp.job[q].eid=uids[base+missk[q]]; g_lp.job[q].s=&m->ws[q];
+                    g_lp.job[q].rep=k3_batch_rep(m,li,g_lp.job[q].eid,first,q);
                 }
                 lp_submit(m,nmiss);
             } else {
                 double t0=now_s();
                 #pragma omp parallel for schedule(dynamic,1)
-                for(int q=0;q<nmiss;q++) expert_read(m,li,uids[base+missk[q]],&m->ws[q]);
+                for(int q=0;q<nmiss;q++){
+                    const int eid=uids[base+missk[q]];
+                    expert_read_rep(m,li,eid,&m->ws[q],k3_batch_rep(m,li,eid,first,q));
+                }
                 m->t_eload+=now_s()-t0;
             }
             m->ebytes+=(uint64_t)nmiss*(uint64_t)m->e_slot;
@@ -1838,23 +2273,25 @@ static void experts_apply_union(Model *m, int li, int nu, const int *uids,
                     usleep(50);
                 m->t_eload+=now_s()-t0;
             }
-#ifdef COLI_VULKAN
+#if defined(COLI_VULKAN) || defined(COLI_CUDA)
             /* #848: offer EVERY expert used this layer, not only the ones that just
              * came off disk. qof[j]>=0 means "this was a RAM-cache miss", which is the
              * right gate for the readiness wait above and the wrong one here: it made
              * the VRAM tier reachable only through disk reads, so the fill stopped the
-             * moment the RAM cache went warm and never resumed. K3_VK_GB was then a cap
-             * that could not be reached rather than the thing that stopped the fill.
-             * Re-offering a resident expert is nearly free -- vk_expert_try_upload
-             * returns on `v->w1` before it touches the per-step quota -- and it reads
-             * only s->buf, which an LRU slot and a ws[] slot populate identically. */
-            if(g_k3_vk) vk_expert_try_upload(m,li,uids[base+j],use[j]);
+             * moment the RAM cache went warm and never resumed. Re-offering a resident
+             * or queued expert is nearly free (XT(note) returns on its state first),
+             * and it reads only s->buf, which an LRU slot and a ws[] slot populate
+             * identically; the tier copies the bytes before this slot can move.
+             * Rows mode runs while a device batch is in flight: k3_vk_step offers
+             * those experts after the join instead. */
+            if(!R&&XT(ready)()){ VktExpertSrc vs=k3_vk_src(m,li,use[j]->buf); XT(note)(li,uids[base+j],&vs); }
 #endif
             int f=pfirst[base+j];
             for(int p2=0;p2<pcnt[base+j];p2++){
                 int t=poslist[f+p2];
                 expert_apply(m,use[j],Z+(int64_t)t*stride,wlist[f+p2],
-                             U+(int64_t)t*stride,gate,up,hz,
+                             R?NULL:U+(int64_t)t*stride,gate,up,
+                             R?R+(int64_t)rslot[f+p2]*stride:hz,
                              zq_all?zq_all+(int64_t)t*stride:NULL,
                              zq_all?zsc_all+(int64_t)t*zng:NULL);
             }
@@ -1869,11 +2306,13 @@ static void experts_apply_union(Model *m, int li, int nu, const int *uids,
                 /* LRU over the UNPINNED slots. pin_seed caps pinned at cap/2, so a
                  * victim always exists; the -1 fallback is a belt-and-braces guard
                  * against a future caller pinning everything and deadlocking here. */
-                int lru=-1;
+                int lru=-1, dev=-1;   /* an expert the Vulkan tier holds goes first (vkt_ram_first) */
                 for(int i=0;i<lc->n;i++){
                     if(lc->s[i].pinned) continue;
+                    if(lc->s[i].eid>=0 && XT(ram_first)(li,lc->s[i].eid)){ if(dev<0 || lc->s[i].used<lc->s[dev].used) dev=i; continue; }
                     if(lru<0 || lc->s[i].used<lc->s[lru].used) lru=i;
                 }
+                if(dev>=0){ lru=dev; XT(ram_gave)(); }
                 if(lru<0) break;                    /* every slot pinned: keep the read */
                 dst=&lc->s[lru];
             }
@@ -1956,14 +2395,494 @@ static void pin_seed(Model *m, int64_t hist){
                 pinned_total,(long long)hist,100.0*conf);
 }
 
-static void moe_forward(Model *m, Layer *l, int li, const float *x, int C, float *out){
-    Cfg *c=&m->c; Moe *o=&l->moe;
-    int E=c->n_experts, K=c->topk, LT=c->latent, MI=c->moe_inter;
-    float *sco=falloc((int64_t)C*E);
-    matmul(sco,x,o->router,C,c->hidden,E);
-    int *idxs=malloc((size_t)C*K*sizeof(int)); float *wsels=falloc((int64_t)C*K);
-    int *keff=malloc((size_t)C*sizeof(int));
-    if(!idxs||!keff){fprintf(stderr,"OOM moe sel\n");exit(1);}
+#if defined(COLI_VULKAN) || defined(COLI_CUDA)
+/* ---- the routed-expert tier on either device (vk_tier.h, cu_tier.h through XT) ---------- */
+#define K3_VK_ROWS 64            /* positions whose pairs one device batch carries at most */
+/* a block type's elements on the tier's device (0: no device form) */
+static int k3_tier_block_elems(int fmt){
+#ifdef COLI_CUDA
+    if(xt_cuda()) return coli_cuda_block_elems(fmt);
+#endif
+#ifdef COLI_VULKAN
+    return coli_vk_block_elems(fmt);
+#else
+    (void)fmt; return 0;
+#endif
+}
+static int k3_vk_in_ram(void *ctx, int li, int e){ return slot_indexed((Model*)ctx,li,e)!=NULL; }
+/* The tier's host pool took `bytes` of the RAM the expert cache was sized from (vk_tier.h,
+ * ram_given): fewer slots a layer, top-k at least (COLI_VK_TIER_HOST_GB sizes the pool
+ * instead, and the cache keeps its size). */
+static size_t g_k3_vk_slot_bytes;
+static void k3_vk_ram_given(void *ctx, size_t bytes){
+    Model *m=(Model*)ctx; const Cfg *c=&m->c; int L=0,was=0,now=0;
+    for(int i=0;m->ecache&&i<c->n_layers;i++) L+=m->ecache[i].s!=NULL;
+    if(L<1||!g_k3_vk_slot_bytes) return;
+    const size_t per=g_k3_vk_slot_bytes*(size_t)L;
+    const int cut=(int)((bytes+per-1)/per);
+    for(int i=0;i<c->n_layers;i++){
+        LCache *lc=&m->ecache[i];
+        if(!lc->s) continue;
+        int cap=lc->cap-cut;
+        if(cap<c->topk) cap=c->topk;
+        if(cap<lc->n) cap=lc->n;   /* slots filled already stay */
+        if(cap>lc->cap) cap=lc->cap;
+        was=lc->cap; now=cap; lc->cap=cap;
+    }
+    fprintf(stderr,"%s kimi_k3: the tier's host pool took %.1f GiB of the RAM the expert cache was sized from: %d slots a layer, not %d\n",
+            XT_TAG,bytes/1073741824.0,now,was);
+}
+static int  k3_vk_load(void *ctx,int li,int e,VktExpertSrc *src,void **h);
+static int  k3_vk_load_batch(void *ctx,int li,const int *e,int n,VktExpertSrc *srcs,void **h);
+static void k3_vk_unhold(void *ctx,void *h);
+static int k3_expert_on_disk(const Model *m, int li, int e){
+    const ERef *er=&m->eref[(int64_t)li*m->c.n_experts+e];
+    if(er->contig) return er->fd[0]>=0;
+    for(int k=0;k<(m->gx?3:6);k++) if(er->fd[k]<0) return 0;
+    return 1;
+}
+static const char *k3_vk_gguf_forms(const Model *m, VktFmt *gu, VktFmt *dn, VktFmt **lgu_out, VktFmt **ldn_out){
+    const Cfg *c=&m->c; const int L=c->n_layers;
+    VktFmt *lgu=malloc((size_t)L*sizeof *lgu), *ldn=malloc((size_t)L*sizeof *ldn);
+    if(!lgu||!ldn){ free(lgu); free(ldn); return "out of memory"; }
+    for(int l=0;l<L;l++){
+        const int *t=m->gx_t+3*l;
+        lgu[l]=ldn[l]=(VktFmt){VKT_SRC_NONE,0};
+        if(!m->L[l].sparse) continue;
+        if(t[0]!=t[1]){ free(lgu); free(ldn); return "gate and up differ in type"; }
+        const int bg=k3_tier_block_elems(100+t[0]), bd=k3_tier_block_elems(100+t[2]);
+        if(!bg||!bd||c->latent%bg||c->moe_inter%bd){ free(lgu); free(ldn); return "a type without a device form"; }
+        lgu[l]=(VktFmt){(VktSrc)(VKT_SRC_GGML+t[0]),0}; ldn[l]=(VktFmt){(VktSrc)(VKT_SRC_GGML+t[2]),0};
+    }
+    int best=-1, bestn=0, forms=0, nsp=0;
+    for(int l=0;l<L;l++){
+        if(!m->L[l].sparse) continue;
+        nsp++;
+        int n=0, first=1;
+        for(int j=0;j<L;j++){
+            if(!m->L[j].sparse) continue;
+            const int same=lgu[j].kind==lgu[l].kind&&ldn[j].kind==ldn[l].kind;
+            n+=same; if(same&&j<l) first=0;
+        }
+        forms+=first;
+        if(n>bestn){ bestn=n; best=l; }
+    }
+    if(best<0){ free(lgu); free(ldn); return "no MoE layer"; }
+    if(forms>VKT_FORMS-1){ free(lgu); free(ldn); return "more distinct types than the tier holds"; }
+    *gu=lgu[best]; *dn=ldn[best];
+    for(int l=0;l<L;l++) if(!m->L[l].sparse){ lgu[l]=*gu; ldn[l]=*dn; }
+    fprintf(stderr,"%s tier kimi_k3: the GGUF experts' blocks go to the device as the file has them (%s gate/up, %s down",
+            XT_TAG,gq_type_name(m->gx_t[3*best]),gq_type_name(m->gx_t[3*best+2]));
+    if(forms>1) fprintf(stderr," on %d of %d MoE layers, the others their own types",bestn,nsp);
+    fprintf(stderr,")\n");
+    if(forms>1){ *lgu_out=lgu; *ldn_out=ldn; } else { free(lgu); free(ldn); }
+    return NULL;
+}
+/* The routed-expert tier's start on its device (XT: Vulkan's, or CUDA's after xt_use_cuda):
+ * the experts' forms, the RAM the cache may still take, the hooks, and the warm start from
+ * the history. lgu/ldn are freed here. 1 = the tier is on. */
+static int k3_tier_open(Model *m, VktFmt gu, VktFmt dn, VktFmt *lgu, VktFmt *ldn, int cap, int nmoe, size_t dense_bytes,
+                        size_t chain_bytes){
+    Cfg *c=&m->c;
+    g_k3_vk_slot_bytes=(size_t)(m->e_slot+8192);
+    VktConfig vc={.engine="kimi_k3",.layers=c->n_layers,.experts=c->n_experts,
+                  .hidden=c->latent,.inter=c->moe_inter,.topk=c->topk,
+                  .gate_up=gu,.down=dn,.layer_gate_up=lgu,.layer_down=ldn,
+                  .act=VKT_ACT_SITU,.act_a=c->situ_b1,.act_b=c->situ_b2,
+                  .max_rows=K3_VK_ROWS*c->topk,
+                  .ram_reserve=(size_t)(m->e_slot+8192)*(size_t)cap*(size_t)nmoe,
+                  .ram_floor=(size_t)(m->e_slot+8192)*(size_t)c->topk*(size_t)nmoe,.ram_given=k3_vk_ram_given,
+                  .ram_later=(size_t)g_k3_ram_later+k3_ps_plan(),
+                  .dense_bytes=dense_bytes,.chain_bytes=chain_bytes,
+                  .in_ram=k3_vk_in_ram,.ram_ctx=m,
+                  .load=k3_vk_load,.release=k3_vk_unhold,.load_ctx=m,.load_batch=k3_vk_load_batch};
+    const int tier_on=XT(init)(&vc,rt_counts_all());
+    free(lgu); free(ldn);   /* read during the start only */
+    if(!tier_on) return 0;
+    atexit(XT(shutdown));
+    int all=c->n_layers*c->n_experts;
+    int *pl=malloc((size_t)all*sizeof(int)), *pe=malloc((size_t)all*sizeof(int));
+    const char *warm=getenv("COLI_VK_TIER_WARM");   /* 0: no warm start, the tier fills as experts pass by */
+    int n=pl&&pe&&!(warm&&*warm=='0')?XT(plan)(pl,pe,all):0;
+    if(n>0){
+        double t0=now_s();
+        #pragma omp parallel for schedule(dynamic,1)
+        for(int i=0;i<n;i++){
+            Slot tmp; memset(&tmp,0,sizeof tmp); tmp.eid=-1;
+            if(!k3_expert_on_disk(m,pl[i],pe[i])){ XT(put)(pl[i],pe[i],NULL); continue; }
+            expert_read(m,pl[i],pe[i],&tmp);
+            VktExpertSrc src=k3_vk_src(m,pl[i],tmp.buf);
+            XT(put)(pl[i],pe[i],&src);
+            compat_aligned_free(tmp.base);   /* expert_read's posix_memalign: _aligned_malloc on Windows (compat.h), never free() (#2311) */
+        }
+        XT(put_done)();
+        XT(warm_report)("kimi_k3", n, now_s() - t0);
+    }
+    free(pl); free(pe);
+    return 1;
+}
+#ifdef COLI_CUDA
+/* The dense matrices w_matmul multiplies, as the device would hold them (cu_dense.h): the
+ * layers' in order, then the head. */
+static size_t k3_cu_w(const W *w){ return cud_bytes(w->fmt,w->O,w->I,w->gs); }
+static size_t k3_cu_dense_bytes(const Model *m){
+    const Cfg *c=&m->c;
+    size_t b=0;
+    for(int i=0;i<c->n_layers;i++){
+        const Layer *l=&m->L[i];
+        if(l->kda){ const Kda *k=&l->a; b+=k3_cu_w(&k->q)+k3_cu_w(&k->k)+k3_cu_w(&k->v)+k3_cu_w(&k->g)+k3_cu_w(&k->o); }
+        else { const Mla *q=&l->m; b+=k3_cu_w(&q->qa)+k3_cu_w(&q->qb)+k3_cu_w(&q->kva)+k3_cu_w(&q->o)+k3_cu_w(&q->g); }
+        if(l->sparse){ const Moe *o=&l->moe;
+            b+=k3_cu_w(&o->lat_down)+k3_cu_w(&o->lat_up)+k3_cu_w(&o->sh_gate)+k3_cu_w(&o->sh_up)+k3_cu_w(&o->sh_down); }
+        else b+=k3_cu_w(&l->d_gate)+k3_cu_w(&l->d_up)+k3_cu_w(&l->d_down);
+    }
+    return b+k3_cu_w(&m->lm_head);
+}
+/* COLI_CUDA's run (K3_CUDA=1, which coli sets for COLI_CUDA=1) with no Vulkan tier: the routed
+ * experts in the tier on the CUDA device (cu_tier.h), resident from the history, and the dense
+ * matrices on the same device as far as its budget goes (cu_dense.h), which the tier's budget
+ * leaves them. Once it is on, the per-call path (cuda_expert_apply, which uploads every routed
+ * MXFP4 expert at every call) stays off: the experts the tier has not taken run on the CPU. */
+/* the CUDA chain (kimi_k3_cuchain.h, included before step_chunk_ex) */
+static int k3u_wanted(const Model *m);
+static size_t k3u_plan_bytes(const Model *m, int ctx);
+static void k3u_start(Model *m);
+static void k3u_report(void);
+static int g_k3u_on;
+static void k3_cu_tier_start(Model *m){
+    Cfg *c=&m->c;
+    int nmoe=0, cap=0;
+    if(!g_k3_cuda||vkt_ready()||!cut_wanted()) return;
+    for(int i=0;i<c->n_layers;i++) if(m->L[i].sparse){ nmoe++; if(m->ecache[i].cap>cap) cap=m->ecache[i].cap; }
+    if(!nmoe) return;
+    xt_use_cuda(1);
+    VktFmt gu={VKT_SRC_MXFP4_E8M0,32}, dn=gu, *lgu=NULL, *ldn=NULL;
+    const char *gno=m->gx?k3_vk_gguf_forms(m,&gu,&dn,&lgu,&ldn):NULL;
+    if(gno){ fprintf(stderr,"[CUDA] tier kimi_k3: the GGUF's experts: %s; the tier stays off\n",gno); xt_use_cuda(0); return; }
+    /* the chain's layers want every dense matrix on the card: all of it with the chain's own
+     * bytes where they fit, else cu_dense.h's half of the free memory, which the chain's first
+     * layers take (kimi_k3_cuchain.h); the tier leaves the room for both */
+    const int dev=coli_cuda_device_at(0), want=k3u_wanted(m);
+    const size_t cb=want?k3u_plan_bytes(m,m->max_t>0?m->max_t:4096):0;
+    size_t dense=want?cud_open_whole("kimi_k3",dev,k3_cu_dense_bytes(m),cb):0;
+    if(!dense) dense=cud_open("kimi_k3",dev,k3_cu_dense_bytes(m));
+    if(want&&dense) k3u_start(m);
+    if(k3_tier_open(m,gu,dn,lgu,ldn,cap,nmoe,dense,g_k3u_on?cb:0)) g_k3_cuda=0;
+    else { xt_use_cuda(0); g_cud.on=0; }
+}
+static void k3_cu_report(const Model *m, const char *scope){
+    if(xt_cuda()) cut_report(scope,m->hits,m->miss);
+    cud_report("kimi_k3");
+    k3u_report();              /* the CUDA chain's line, when it ran */
+}
+#endif
+#endif
+
+#ifdef COLI_VULKAN
+/* ---- the device's place in a run (COLI_VULKAN=1) ----------------------------
+ * After the history is read: the routed-expert tier (vk_tier.c) with a warm start
+ * from that history, then the shared experts where coli_vk_dense() puts the dense
+ * matrices. Its reports: one "[VK] kimi_k3" line of device matmuls and the tier's
+ * line, at the end of a run and of every serve turn. */
+/* the dense chain (kimi_k3_chain.h, included before step_chunk_ex) */
+static void k3c_start(Model *m, int tier_on);
+static void k3c_atexit(void);
+static void k3c_adopt_shared(Model *m);
+static void k3c_report(void);
+static int g_k3c_on;
+static size_t k3_w_bytes(const W *w){
+    int fmt=k3_vk_fmt(w);
+    if(fmt==10) return coli_vk_f32_payload(w->f,w->I,w->O);   /* bf16 or f16 where exact */
+    if(fmt==1)  return (size_t)w->O*w->I+(size_t)w->O*4;
+    if(fmt==4)  return (size_t)w->O*((w->I+1)/2)+(size_t)w->O*((w->I+w->gs-1)/w->gs)*4;
+    return 0;
+}
+/* the shared experts: the dense matrices this engine puts on the device */
+static size_t k3_vk_dense_bytes(const Model *m){
+    size_t b=0;
+    for(int i=0;i<m->c.n_layers;i++){
+        if(!m->L[i].sparse) continue;
+        const Moe *o=&m->L[i].moe;
+        b+=k3_w_bytes(&o->sh_gate)+k3_w_bytes(&o->sh_up)+k3_w_bytes(&o->sh_down);
+    }
+    return b;
+}
+static void k3_dho_upload(W *w, size_t *b, int *n){ (void)b; if(k3_w_host_bytes(w)&&!w->mapped&&w_vk_upload(w)) (*n)++; }
+/* A GGUF's head stays on the host: a prompt's rows other than the last go through the CPU's
+ * w_matmul (the per-matrix path has no block GEMV), and a dropped head would be read back
+ * from disk for each. The chain's layers' blocks go: only a lost device needs them again. */
+static int k3_dho_keeps(const W *w){ return w->fmt>=100&&g_k3_dho_model&&w==&g_k3_dho_model->lm_head; }
+static void k3_dho_drop(W *w, size_t *b, int *n){
+    if(!w->vk||w->vk_gone||!w->vk_name||w->mapped||k3_dho_keeps(w)) return;
+    size_t x=k3_w_host_bytes(w);
+    if(!x) return;
+    free(w->f); free(w->q8); free(w->q4); free(w->s); free(w->gg);
+    w->f=NULL; w->q8=NULL; w->q4=NULL; w->s=NULL; w->gg=NULL; w->vk_gone=1;
+    coli_vk_dense_host_dropped(x);
+    *b+=x; (*n)++;
+}
+static ColiVkTensor *k3c_f32_tensor(int li, int which);   /* kimi_k3_chain.h */
+static void k3_dho_f32_drop(Model *m, float **p, const char *name, int64_t n){
+    if(!*p) return;
+    g_k3_f32=realloc(g_k3_f32,(size_t)(g_k3_f32_n+1)*sizeof(*g_k3_f32));
+    if(!g_k3_f32){fprintf(stderr,"OOM f32 home\n");exit(1);}
+    K3F32Home *h=&g_k3_f32[g_k3_f32_n++];
+    h->p=p; h->n=n; snprintf(h->name,sizeof h->name,"%s",name);
+    free(*p); *p=NULL;
+    coli_vk_dense_host_dropped((size_t)n*4);
+    (void)m;
+}
+/* The W matrices up first, into their own vk, so the chain adopts the same copies; the
+ * host copies go once the chain is set up, and the f32 ones the chain holds with them. */
+static void k3_dho_place(Model *m){
+    size_t b=0; int n=0;
+    k3_dho_each(m,k3_dho_drop,&b,&n);
+    if(g_k3c_on){
+        const Cfg *c=&m->c; char nm[200];
+        for(int i=0;i<c->n_layers&&i<g_k3_dho_layers;i++){   /* the chain's layers: it holds their f32 matrices */
+            Layer *l=&m->L[i];
+            if(l->sparse){
+                snprintf(nm,sizeof nm,"model.layers.%d.block_sparse_moe.gate.weight",i);
+                l->moe.vk_router=k3c_f32_tensor(i,0);
+                k3_dho_f32_drop(m,&l->moe.router,nm,(int64_t)c->n_experts*c->hidden);
+            }
+            if(l->kda){
+                l->a.vk_fa=k3c_f32_tensor(i,1); l->a.vk_fb=k3c_f32_tensor(i,2); l->a.vk_bp=k3c_f32_tensor(i,3);
+                snprintf(nm,sizeof nm,"model.layers.%d.self_attn.f_a_proj.weight",i);
+                k3_dho_f32_drop(m,&l->a.fa,nm,(int64_t)c->kda_hd*c->hidden);
+                snprintf(nm,sizeof nm,"model.layers.%d.self_attn.f_b_proj.weight",i);
+                k3_dho_f32_drop(m,&l->a.fb,nm,(int64_t)c->kda_proj*c->kda_hd);
+                snprintf(nm,sizeof nm,"model.layers.%d.self_attn.b_proj.weight",i);
+                k3_dho_f32_drop(m,&l->a.bp,nm,(int64_t)c->kda_heads*c->hidden);
+            }
+        }
+    }
+    coli_vk_dense_host_placed("kimi_k3",g_k3c_on
+        ? "the embedding (read from disk per token), norms, vectors and the AttnRes weights"
+        : "the embedding (read from disk per token), norms, vectors, the AttnRes weights, the routers and the KDA decay and beta projections (f32: without the chain the CPU computes them)");
+}
+/* A GGUF's experts on the tier: each layer's types as the file has them (the device's block
+ * formats), the commonest pair the tier's main form, the dense layer that one too. NULL, or
+ * why the tier cannot take them. */
+static void k3_vk_tier_start(Model *m){
+    Cfg *c=&m->c;
+    if(!g_k3_vk) return;
+    int nmoe=0, cap=0, cuda_on=0;
+    for(int i=0;i<c->n_layers;i++) if(m->L[i].sparse){ nmoe++; if(m->ecache[i].cap>cap) cap=m->ecache[i].cap; }
+#ifdef COLI_CUDA
+    cuda_on=g_k3_cuda&&!m->gx;   /* the CUDA experts are MXFP4's */
+#endif
+    VktFmt gu={VKT_SRC_MXFP4_E8M0,32}, dn=gu, *lgu=NULL, *ldn=NULL;
+    const char *gno=m->gx&&nmoe&&vkt_wanted()&&!cuda_on?k3_vk_gguf_forms(m,&gu,&dn,&lgu,&ldn):NULL;
+    if(gno){ fprintf(stderr,"[VK] tier kimi_k3: the GGUF's experts: %s; the tier stays off\n",gno); nmoe=0; }
+    /* COLI_VK_DENSE_HOST: every W into its own vk first (with the chain's fit, its setup
+     * puts each of its layers' there, layer by layer) */
+    if(g_k3_dho&&g_k3_fit.L<1){ size_t b=0; int n=0; k3_dho_each(m,k3_dho_upload,&b,&n); }
+    k3c_start(m,nmoe&&vkt_wanted()&&!cuda_on);   /* COLI_VK_CHAIN: the trunk on the device, before the tier sizes itself */
+    if(g_k3_dho&&g_k3_fit.L>0&&!g_k3c_on){ size_t b=0; int n=0; k3_dho_each(m,k3_dho_upload,&b,&n); }   /* no chain after all: the per-matrix path's */
+    if(g_k3_dho) k3_dho_place(m);                /* then the host copies go, before the tier sizes its budget */
+    if(cuda_on) fprintf(stderr,"[VK] tier kimi_k3: the CUDA expert tier is on and wins; the Vulkan tier stays off\n");
+    else if(nmoe&&vkt_wanted()){
+        atexit(coli_vk_shutdown);   /* before the tier's start, which makes the expert batch's pipelines and can still refuse (no room): the device goes at exit either way, after the tier's teardown */
+        k3_tier_open(m,gu,dn,lgu,ldn,cap,nmoe,
+                     coli_vk_dense()&&!g_k3c_on&&!g_k3_dho&&!g_k3_partial?k3_vk_dense_bytes(m):0,0);   /* the chain's are there already; a partial chain: nothing more goes up */
+    }
+    if(!vkt_ready()&&!coli_vk_dense()) coli_vk_dense_decide("kimi_k3",0,1);   /* no tier after all */
+    if(coli_vk_dense()){
+        k3c_adopt_shared(m);   /* the chain's copies, where it made them */
+        int nsh=0;
+        for(int i=0;i<c->n_layers;i++){
+            if(!m->L[i].sparse) continue;
+            Moe *o=&m->L[i].moe;
+            if(g_k3_partial)   /* a partial chain: nothing new goes up, the CPU's layers keep theirs */
+                nsh+=(o->sh_gate.vk!=NULL)+(o->sh_up.vk!=NULL)+(o->sh_down.vk!=NULL);
+            else nsh+=w_vk_upload(&o->sh_gate)+w_vk_upload(&o->sh_up)+w_vk_upload(&o->sh_down);
+        }
+        size_t used=0, count=0; coli_vk_mem_info(&used,&count);
+        fprintf(stderr,"[VK] kimi_k3: %d shared-expert matrices on the device (%.2f MiB)\n",nsh,used/1048576.0);
+    }
+    k3c_atexit();              /* after the tier's: the chain goes before the device */
+}
+static void k3_vk_report(const Model *m, const char *scope){
+    if(!g_k3_vk) return;
+    fprintf(stderr,"[VK] kimi_k3: %llu matmuls on the GPU\n",coli_vk_matmul_calls());
+    { size_t bytes=0, tensors=0; coli_vk_mem_info(&bytes,&tensors);
+      fprintf(stderr,"[VK] kimi_k3: %zu resident matrices on the device, %.1f MiB\n",tensors,bytes/1048576.0); }
+    vkt_report(scope,m->hits,m->miss);
+    k3c_report();              /* the dense chain's line, when it ran */
+}
+#endif
+
+/* The two fused shared experts at full width, [C, hidden] (falloc'd). */
+static float *k3_shared(Model *m, Moe *o, const float *x, int C){
+    Cfg *c=&m->c;
+    int shi=c->moe_inter*c->n_shared;
+    float *sg=falloc((int64_t)C*shi), *su=falloc((int64_t)C*shi), *sd=falloc((int64_t)C*c->hidden);
+    w_matmul(sg,x,&o->sh_gate,C); w_matmul(su,x,&o->sh_up,C);
+    for(int64_t i=0;i<(int64_t)C*shi;i++) sg[i]=situf_(sg[i],su[i],c->situ_b1,c->situ_b2);
+    w_matmul(sd,sg,&o->sh_down,C);
+    free(sg); free(su);
+    return sd;
+}
+
+#if defined(COLI_VULKAN) || defined(COLI_CUDA)
+/* The tier's streaming (a big prompt chunk's cold experts on the device): a group of
+ * experts as experts_apply_union resolves them -- the layer cache, the misses read into
+ * the working-set slots in parallel -- each valid until the tier gives it back; the
+ * misses then join the LRU as experts_apply_union's do, when the group's last one is
+ * given back (before anything else can reuse the working set). */
+static int g_k3s_layer=-1, g_k3s_nmiss=0, g_k3s_held=0;
+static void k3_vk_promote(Model *m){
+    int li=g_k3s_layer, nmiss=g_k3s_nmiss;
+    g_k3s_layer=-1; g_k3s_nmiss=0; g_k3s_held=0;
+    if(li<0 || nmiss<=0) return;
+    LCache *lc=&m->ecache[li];
+    int promo = nmiss<lc->cap ? nmiss : lc->cap;
+    for(int a=0;a<promo;a++){
+        int q=nmiss-1-a; Slot *dst;
+        if(lc->n<lc->cap) dst=&lc->s[lc->n++];
+        else {
+            int lru=-1;
+            for(int i=0;i<lc->n;i++){
+                if(lc->s[i].pinned) continue;
+                if(lru<0 || lc->s[i].used<lc->s[lru].used) lru=i;
+            }
+            if(lru<0) break;
+            dst=&lc->s[lru];
+        }
+        cache_promote(m,li,dst,&m->ws[q]);
+    }
+}
+static int k3_vk_load_batch(void *ctx,int li,const int *e,int n,VktExpertSrc *srcs,void **h){
+    Model *m=ctx;
+    k3_vk_promote(m);
+    if(n<1) return 0;
+    if(n>LP_MAX) n=LP_MAX;
+    if(n>64) n=64;
+    Slot *use[64]; int miss[64], nmiss=0;
+    for(int j=0;j<n;j++){
+        ehit_mark(m,li,e[j]);
+        use[j]=slot_find(m,li,e[j]);
+        if(!use[j]){ m->miss++; use[j]=&m->ws[nmiss]; miss[nmiss++]=j; }
+    }
+    if(nmiss){
+        const uint64_t first=mirror_take(&m->mir,nmiss);
+        double t0=now_s();
+        #pragma omp parallel for schedule(dynamic,1)
+        for(int q=0;q<nmiss;q++) expert_read_rep(m,li,e[miss[q]],&m->ws[q],k3_batch_rep(m,li,e[miss[q]],first,q));
+        m->t_eload+=now_s()-t0;
+        m->ebytes+=(uint64_t)nmiss*(uint64_t)m->e_slot;
+    }
+    for(int j=0;j<n;j++){ srcs[j]=k3_vk_src(m,li,use[j]->buf); h[j]=m; }
+    g_k3s_layer=li; g_k3s_nmiss=nmiss; g_k3s_held=n;
+    return n;
+}
+static int k3_vk_load(void *ctx,int li,int e,VktExpertSrc *src,void **h){
+    return k3_vk_load_batch(ctx,li,&e,1,src,h)==1;
+}
+static void k3_vk_unhold(void *ctx,void *h){ (void)h; if(g_k3s_held>0 && --g_k3s_held==0) k3_vk_promote((Model *)ctx); }
+/* ---- the shared Vulkan routed-expert tier, one MoE layer step -------------
+ * k3_vk_issue hands the step's (position, rank) pairs whose expert is resident
+ * on the device to one asynchronous batch (XT(issue)) as soon as z is known.
+ * The CPU then reads and computes the other pairs (experts_apply_union in rows
+ * mode: an expert the device took entirely is never read from disk) and the
+ * shared experts while the batch runs; after the join every pair's output
+ * joins its position in the order the CPU-only run adds them -- the union's
+ * order (disk offset), the device's rows and the CPU's alike -- so the order of
+ * the sum never depends on which experts were resident, and an expert computed
+ * on the CPU keeps the CPU run's bits. The experts the CPU computed are offered
+ * to the tier (XT(note)) after the join, those still in the RAM cache: a
+ * promotion that displaces a resident then frees it at once, and its upload
+ * starts on a pool with room instead of waiting on the uploader thread for the
+ * join's free. */
+typedef struct { int *idx, *left; uint8_t *taken; const float **dev; int ndev; } K3VkStep;
+static void k3_vk_issue(Model *m, int li, int C, const int *keff, const int *idxs,
+                        const float *z, K3VkStep *st){
+    int K=m->c.topk, E=m->c.n_experts, n=C*K;
+    st->idx=malloc((size_t)n*sizeof(int)); st->taken=malloc((size_t)n);
+    st->dev=malloc((size_t)n*sizeof(*st->dev)); st->left=calloc((size_t)E,sizeof(int));
+    if(!st->idx||!st->taken||!st->dev||!st->left){ fprintf(stderr,"OOM vk step\n"); exit(1); }
+    for(int t=0;t<C;t++) for(int kk=0;kk<K;kk++)
+        st->idx[(int64_t)t*K+kk]=kk<keff[t]?idxs[(int64_t)t*K+kk]:-1;
+    st->ndev=XT(issue)(li,z,C,K,st->idx,st->taken);
+    for(int i=0;i<n;i++){
+        if(st->idx[i]<0) continue;
+        if(st->taken[i]) ehit_mark(m,li,st->idx[i]);
+        else st->left[st->idx[i]]++;          /* pairs of this expert the CPU computes */
+    }
+}
+static void k3_vk_step_free(K3VkStep *st){
+    free(st->idx); free(st->left); free(st->taken); free(st->dev);
+    memset(st,0,sizeof(*st));
+}
+/* The entries of the union lists whose pair is (taken == want), as lists of their
+ * own in the same order; rslot = the entry's index in the full lists. */
+static int k3_vk_sublist(int nu, const int *uid, const int *pfirst, const int *pcnt,
+                         const int *poslist, const float *wlist, const int *epair,
+                         const uint8_t *taken, int want,
+                         int *u2, int *f2, int *c2, int *p2, float *w2, int *s2){
+    int n2=0, at=0;
+    for(int j=0;j<nu;j++){
+        int start=at;
+        for(int q=0;q<pcnt[j];q++){
+            int e=pfirst[j]+q;
+            if(!!taken[epair[e]]!=want) continue;
+            p2[at]=poslist[e]; w2[at]=wlist[e]; s2[at]=e; at++;
+        }
+        if(at>start){ u2[n2]=uid[j]; f2[n2]=start; c2[n2]=at-start; n2++; }
+    }
+    return n2;
+}
+/* The step after k3_vk_issue: the CPU's pairs, the shared experts (returned),
+ * the join, and the sum into u in the CPU run's order. */
+static float *k3_vk_step(Model *m, Moe *o, int li, int C, const float *x, const float *z,
+                         float *u, int nu, const int *uid, const int *pfirst, const int *pcnt,
+                         const int *poslist, const float *wlist,
+                         float *gate, float *up, float *hz, K3VkStep *st){
+    Cfg *c=&m->c; int K=c->topk, LT=c->latent;
+    int tot=0;
+    for(int j=0;j<nu;j++) tot+=pcnt[j];
+    int *epair=malloc((size_t)tot*sizeof(int));
+    int *u2=malloc((size_t)nu*sizeof(int)), *f2=malloc((size_t)nu*sizeof(int)), *c2=malloc((size_t)nu*sizeof(int));
+    int *p2=malloc((size_t)tot*sizeof(int)), *s2=malloc((size_t)tot*sizeof(int));
+    float *w2=falloc(tot), *R=falloc((int64_t)tot*LT);
+    if(!epair||!u2||!f2||!c2||!p2||!s2){ fprintf(stderr,"OOM vk step\n"); exit(1); }
+    for(int j=0;j<nu;j++) for(int q=0;q<pcnt[j];q++){       /* entry -> its (position, rank) */
+        int e=pfirst[j]+q, t=poslist[e], kk=0;
+        while(kk<K-1&&st->idx[(int64_t)t*K+kk]!=uid[j]) kk++;
+        epair[e]=t*K+kk;
+    }
+    int n2=k3_vk_sublist(nu,uid,pfirst,pcnt,poslist,wlist,epair,st->taken,0,u2,f2,c2,p2,w2,s2);
+    if(n2) experts_apply_union(m,li,n2,u2,f2,c2,p2,w2,z,LT,u,gate,up,hz,R,s2);
+    float *sd=x?k3_shared(m,o,x,C):NULL;                    /* while the batch runs (x NULL: the dense chain's) */
+    if(st->ndev&&!XT(join)(st->dev)){                       /* the batch failed: those pairs here */
+        n2=k3_vk_sublist(nu,uid,pfirst,pcnt,poslist,wlist,epair,st->taken,1,u2,f2,c2,p2,w2,s2);
+        if(n2) experts_apply_union(m,li,n2,u2,f2,c2,p2,w2,z,LT,u,gate,up,hz,R,s2);
+        memset(st->taken,0,(size_t)C*K);
+    } else
+        for(int j=0;j<nu;j++){                              /* the CPU's experts, nothing in flight */
+            Slot *sl=st->left[uid[j]]?slot_indexed(m,li,uid[j]):NULL;
+            if(!sl) continue;
+            VktExpertSrc vs=k3_vk_src(m,li,sl->buf);
+            XT(note)(li,uid[j],&vs);
+        }
+    for(int j=0;j<nu;j++) for(int q=0;q<pcnt[j];q++){
+        int e=pfirst[j]+q, t=poslist[e], pr=epair[e];
+        const float *row=st->taken[pr]?st->dev[pr]:R+(int64_t)e*LT;
+        float *ut=u+(int64_t)t*LT, wk=wlist[e];
+        for(int i=0;i<LT;i++) ut[i]+=wk*row[i];
+    }
+    free(epair); free(u2); free(f2); free(c2); free(p2); free(s2); free(w2); free(R);
+    return sd;
+}
+#endif
+
+/* The router's choice for C rows from their raw scores (sco [C][E], turned into
+ * sigmoids in place): the top-k with the correction bias, the weights renormalized,
+ * K3_TOPP; idxs and wsels [C][K], keff[C] the ranks kept. */
+static void k3_moe_route(Model *m, Moe *o, int li, float *sco, int C, int *idxs, float *wsels, int *keff){
+    Cfg *c=&m->c;
+    int E=c->n_experts, K=c->topk;
     for(int t=0;t<C;t++){
         float *st=sco+(int64_t)t*E;
         for(int e=0;e<E;e++) st[e]=sigmoidf_(st[e]);
@@ -2001,10 +2920,21 @@ static void moe_forward(Model *m, Layer *l, int li, const float *x, int C, float
         keff[t]=Kt;
         rt_route(li,t,idx,wsel,Kt);        /* traces and counts, one call */
     }
-    float *z=falloc((int64_t)C*LT), *u=falloc((int64_t)C*LT);
-    float *gate=falloc(MI), *up=falloc(MI), *hz=falloc(LT);
-    w_matmul(z,x,&o->lat_down,C);
-    memset(u,0,(size_t)C*LT*sizeof(float));
+}
+
+/* The routed experts of C rows in the latent: u[C][LT] (zeroed by the caller) gets
+ * every kept rank's weighted output, in the union's order. x: the rows the shared
+ * experts read while a tier batch runs (NULL: the dense chain computes them on the
+ * device); their output is returned when this step computed it, else NULL. */
+static float *k3_moe_experts(Model *m, Moe *o, int li, const float *x, const float *z, int C,
+                             const int *keff, const int *idxs, const float *wsels, float *u){
+    Cfg *c=&m->c;
+    int E=c->n_experts, K=c->topk, LT=c->latent, MI=c->moe_inter;
+    float *gate=falloc(MI), *up=falloc(MI), *hz=falloc(LT), *sd=NULL;
+#if defined(COLI_VULKAN) || defined(COLI_CUDA)
+    K3VkStep vst={0};             /* the device's pairs, issued before the union is read */
+    if(XT(ready)()) k3_vk_issue(m,li,C,keff,idxs,z,&vst);
+#endif
     /* union across the chunk: each unique expert loads ONCE and applies to
      * every position that selected it (position lists via counting sort).
      * With QB-flat routing the dedup is modest (~15% at C=32), but the loads
@@ -2042,44 +2972,46 @@ static void moe_forward(Model *m, Layer *l, int li, const float *x, int C, float
         }
         if(!g_k3_direct)
             for(int j=0;j<nu;j++){
-                ERef *er=&m->eref[(int64_t)li*E+uid[j]];
-                int64_t sizes[6]={m->e_w1p,m->e_w1s,m->e_w2p,m->e_w2s,m->e_w1p,m->e_w1s};
-                if(er->contig){ if(er->fd[0]>=0) posix_fadvise(er->fd[0],er->off[0],m->e_slot,POSIX_FADV_WILLNEED); }
-                else for(int k2=0;k2<6;k2++) if(er->fd[k2]>=0) posix_fadvise(er->fd[k2],er->off[k2],sizes[k2],POSIX_FADV_WILLNEED);
-            }
-#ifdef COLI_VULKAN
-        /* decode: tier-resident experts run on the GPU and drop out of the
-         * disk union — that skip is the I/O saving. C>1 prefill stays on the
-         * CPU-batched path (and still feeds the tier via the upload hook). */
-        if(g_k3_vk&&C==1){
-            int keep=0;
-            for(int j=0;j<nu;j++){
-                int handled=0;
-                if(pcnt[j]==1){
-                    int t=poslist[pfirst[j]];
-                    handled=vk_expert_apply(m,li,uid[j],z+(int64_t)t*LT,
-                                            wlist[pfirst[j]],u+(int64_t)t*LT,gate,up,hz);
-                }
-                if(!handled){ uid[keep]=uid[j]; pcnt[keep]=pcnt[j]; pfirst[keep]=pfirst[j]; keep++; }
-            }
-            nu=keep;
-        }
+#if defined(COLI_VULKAN) || defined(COLI_CUDA)
+                if(vst.ndev&&!vst.left[uid[j]]) continue;   /* the device computes it: nothing to read */
 #endif
-        experts_apply_union(m,li,nu,uid,pfirst,pcnt,poslist,wlist,z,LT,u,gate,up,hz);
+                k3_expert_hint(m,li,uid[j]);
+            }
+#if defined(COLI_VULKAN) || defined(COLI_CUDA)
+        if(vst.ndev) sd=k3_vk_step(m,o,li,C,x,z,u,nu,uid,pfirst,pcnt,poslist,wlist,gate,up,hz,&vst);
+        else
+#endif
+        experts_apply_union(m,li,nu,uid,pfirst,pcnt,poslist,wlist,z,LT,u,gate,up,hz,NULL,NULL);
         free(map);free(uid);free(pcnt);free(pfirst);free(poslist);free(wlist);free(cur);
     }
+#if defined(COLI_VULKAN) || defined(COLI_CUDA)
+    k3_vk_step_free(&vst);
+#endif
+    free(gate);free(up);free(hz);
+    return sd;
+}
+
+static void moe_forward(Model *m, Layer *l, int li, const float *x, int C, float *out){
+    Cfg *c=&m->c; Moe *o=&l->moe;
+    int E=c->n_experts, K=c->topk, LT=c->latent;
+    float *sco=falloc((int64_t)C*E);
+    if(!K3_F32_DEV(o->vk_router,sco,x,C,c->hidden,E)){ K3_F32_NEED(o->router); matmul(sco,x,o->router,C,c->hidden,E); }
+    int *idxs=malloc((size_t)C*K*sizeof(int)); float *wsels=falloc((int64_t)C*K);
+    int *keff=malloc((size_t)C*sizeof(int));
+    if(!idxs||!keff){fprintf(stderr,"OOM moe sel\n");exit(1);}
+    k3_moe_route(m,o,li,sco,C,idxs,wsels,keff);
+    float *z=falloc((int64_t)C*LT), *u=falloc((int64_t)C*LT);
+    w_matmul(z,x,&o->lat_down,C);
+    memset(u,0,(size_t)C*LT*sizeof(float));
+    float *sd=k3_moe_experts(m,o,li,x,z,C,keff,idxs,wsels,u);
     for(int t=0;t<C;t++)
         rmsnorm_(u+(int64_t)t*LT,u+(int64_t)t*LT,o->lat_norm,LT,c->eps);
     w_matmul(out,u,&o->lat_up,C);
-    /* shared experts at full width */
-    int shi=MI*c->n_shared;
-    float *sg=falloc((int64_t)C*shi), *su=falloc((int64_t)C*shi), *sd=falloc((int64_t)C*c->hidden);
-    w_matmul(sg,x,&o->sh_gate,C); w_matmul(su,x,&o->sh_up,C);
-    for(int64_t i=0;i<(int64_t)C*shi;i++) sg[i]=situf_(sg[i],su[i],c->situ_b1,c->situ_b2);
-    w_matmul(sd,sg,&o->sh_down,C);
+    /* shared experts at full width (a tier step computed them while its batch ran) */
+    if(!sd) sd=k3_shared(m,o,x,C);
     for(int64_t d=0;d<(int64_t)C*c->hidden;d++) out[d]+=sd[d];
     free(sco);free(idxs);free(wsels);free(keff);
-    free(z);free(u);free(gate);free(up);free(hz);free(sg);free(su);free(sd);
+    free(z);free(u);free(sd);
 }
 
 static void dense_forward(Model *m, Layer *l, const float *x, int C, float *out){
@@ -2181,64 +3113,140 @@ static int k3_layers_forward_range(Model *m, float *hidden, float *bres,
     return cancelled&&*cancelled?-1:0;
 }
 
-static float *step_chunk_ex(Model *m, const int *ids, int pos0, int C,
-                            K3CancelPoll poll_cancel, void *cancel_context,
-                            int *cancelled){
-    Cfg *c=&m->c; int D=c->hidden;
-    if(cancelled) *cancelled=0;
-#ifdef COLI_VULKAN
-    /* Routed-tier upload budget for this step. Fixed cap by default;
-     * K3_VK_UP=auto bounds the inline upload time to a fraction of the
-     * measured decode step instead (hybrid_split.h) — legacy cap until both
-     * rates have samples, so enabling auto never starts worse. */
-    if(g_vk_up_auto&&!g_vk_full)
-        g_vk_cap_now=coli_k3_fill_budget(g_vk_step_ema,g_vk_upload_ema,
-                                         g_vk_fill_frac,g_vk_upcap);
-    g_vk_up_left=g_vk_up_auto?g_vk_cap_now:g_vk_upcap;
-    double vk_step_t0=(g_vk_up_auto&&C==1)?now_s():0.0;
-#endif
-    int nbmax=(c->n_layers+c->res_bs-1)/c->res_bs;
-    float *hidden=falloc((int64_t)C*D), *bres=falloc((int64_t)C*nbmax*D);
-    float *mix=falloc(D);
-    int nb=0;
+/* Canale logprobs (modalita jev). Anche qui la fotografia dello stato c'e
+ * gia: si chiama K3Ckpt e salva kstate piu le tre finestre di convoluzione di
+ * ogni strato KDA. Mancava la lettura del prefill e, alla fotografia, i logit
+ * finali: senza quelli il primo token fresco di ogni opzione resta senza
+ * predittore.
+ *
+ * Il prefill qui va a blocchi (K3_CHUNK), quindi la posizione che predice il
+ * primo token di un blocco sta nel blocco PRECEDENTE. Il riporto tiene quella
+ * riga di logit fra un blocco e l'altro; all'inizio lo riempie la fotografia. */
+static int    g_echo_k = 0;
+static const char *g_echo_id = NULL;
+static Tok   *g_echo_tok = NULL;
+static float *g_echo_carry = NULL;      /* logit dell'ultima posizione gia fatta */
+static int    g_echo_carry_ok = 0;
+
+static void k3_echo(const char *id, int pos, int token, const float *lo, int V, int k){
+    char tail[1024]; coli_logprob_tail(tail, sizeof tail, lo, V, token, k);
+    char piece[512]; int n = g_echo_tok ? tok_decode(g_echo_tok, &token, 1, piece, (int)sizeof piece) : 0;
+    if(n<0) n=0;
+    printf("ECHO %s %d %d%s\n", id, n, pos, tail);
+    if(n>0) fwrite(piece,1,(size_t)n,stdout);
+    fputc('\n', stdout); fflush(stdout);
+}
+
+/* The input rows of positions pos0..pos0+C-1: the embeddings of ids, or K3_X0's rows. */
+static void k3_embed(Model *m, const int *ids, int pos0, int C, float *hidden){
+    int D=m->c.hidden;
     for(int t=0;t<C;t++){
         if(g_x0){
             if(pos0+t>=g_x0_n){ fprintf(stderr,"K3_X0: pos %d beyond %d injected rows\n",pos0+t,g_x0_n); exit(1); }
             memcpy(hidden+(int64_t)t*D,g_x0+(int64_t)(pos0+t)*D,D*sizeof(float));
         } else {
             char nm[512]; snprintf(nm,sizeof(nm),"%smodel.embed_tokens.weight",m->pfx);
+            const st_tensor *et=st_find(&m->S,nm);
+            if(et&&st_is_ggml(et->dtype)){   /* a GGUF's embedding: the id's row of blocks, dequantized */
+                const int gt=st_ggml_type(et->dtype); const int64_t rb=gq_row_bytes(gt,D);
+                uint8_t row[16384];
+                if(rb<0||rb>(int64_t)sizeof(row)){ fprintf(stderr,"%s: a row of %d in %s does not fit\n",nm,D,gq_type_name(gt)); exit(1); }
+                st_read_slice_raw_cap(&m->S,nm,(int64_t)ids[t]*rb,rb,row,rb,0);
+                gq_dequant_row(gt,row,hidden+(int64_t)t*D,D);
+            } else
             st_read_slice_f32(&m->S,nm,(int64_t)ids[t]*D,D,hidden+(int64_t)t*D,0);
         }
     }
+}
+
+#ifdef COLI_VULKAN
+#include "kimi_k3_chain.h"   /* COLI_VK_CHAIN: every layer's dense chain on the device */
+#endif
+#ifdef COLI_CUDA
+#include "kimi_k3_cuchain.h" /* COLI_CUDA_CHAIN: the first layers on the CUDA device */
+#endif
+
+static float *step_chunk_ex(Model *m, const int *ids, int pos0, int C,
+                            K3CancelPoll poll_cancel, void *cancel_context,
+                            int *cancelled){
+    Cfg *c=&m->c; int D=c->hidden;
+    if(cancelled) *cancelled=0;
+    int nbmax=(c->n_layers+c->res_bs-1)/c->res_bs;
+    float *hidden=falloc((int64_t)C*D), *bres=falloc((int64_t)C*nbmax*D);
+    float *mix=falloc(D);
+    int nb=0;
+    k3_embed(m,ids,pos0,C,hidden);
     if(pos0==0&&C<=1) fprintf(stderr,"[DBG] step_chunk pos=%d C=%d metal=%d\n", pos0, C, g_k3_metal);
-    k3_layers_forward_range(m,hidden,bres,&nb,pos0,C,0,c->n_layers,
-                            poll_cancel,cancel_context,cancelled);
+    int echo_on = g_echo_k>0 && g_echo_id;
+    int from=0;   /* the first layer the CPU runs */
+#ifdef COLI_VULKAN
+    /* the layers on the device (kimi_k3_chain.h). Every layer: the final rows (fin, when
+     * the head reads more than the last one) and the last row's logits (dev_last) come
+     * back. A partial chain's first N: the rows' AttnRes state after layer N - 1 comes
+     * back in hidden, bres and nb, and the CPU runs the rest from there. 0: the CPU runs
+     * every layer below, its state current first */
+    float *fin=NULL, *dev_last=NULL; int chain=0;
+    if(g_k3c_on){
+        chain=k3c_forward(m,hidden,bres,&nb,pos0,C,g_lfp||g_k3_val_lfp||echo_on,&fin,&dev_last,
+                          poll_cancel,cancel_context,cancelled);
+        if(!chain) k3c_cpu_step(m,pos0);
+    }
+    from=chain;
+#endif
+#ifdef COLI_CUDA
+    /* the CUDA chain's first layers (kimi_k3_cuchain.h): each row's AttnRes state after them
+     * comes back in hidden, bres and nb, and the CPU runs the rest and the head from there */
+    if(!from&&g_k3u_on){
+        from=k3u_forward(m,hidden,bres,&nb,pos0,C,poll_cancel,cancel_context,cancelled);
+        if(!from) k3u_cpu_step(m,pos0);
+    }
+#endif
+    if(from<c->n_layers&&!(cancelled&&*cancelled))
+        k3_layers_forward_range(m,hidden,bres,&nb,pos0,C,from,c->n_layers,
+                                poll_cancel,cancel_context,cancelled);
     float *logits=NULL;
     if((!cancelled||!*cancelled)&&m->has_head){
         double t0=now_s();
         for(int t=0;t<C;t++){
             /* head only where needed: the chunk's last token (feeds sampling)
              * and every position when K3_LOGITS dumps teacher-forced logits;
-             * also all positions during Phase 10 validation */
-            if(!g_lfp && !g_k3_val_lfp && t<C-1) continue;
+             * also all positions during Phase 10 validation; and every
+             * position when a request asked for the logprobs channel */
+            if(!g_lfp && !g_k3_val_lfp && !echo_on && t<C-1) continue;
+            float *lo=falloc(c->vocab);
+#ifdef COLI_VULKAN
+            if(chain==c->n_layers){   /* the chain's final rows, normalized; the last row's logits from the device */
+                if(t==C-1&&dev_last) memcpy(lo,dev_last,(size_t)c->vocab*sizeof(float));
+                else w_matmul(lo,fin+(int64_t)t*D,&m->lm_head,1);
+            } else
+#endif
+            {
             res_mix(mix,hidden+(int64_t)t*D,bres+(int64_t)t*nbmax*D,nb,D,m->out_sw,c->eps);
             rmsnorm_(mix,mix,m->final_norm,D,c->eps);
             if(m->trace) fwrite(mix,sizeof(float),D,m->trace);
-            float *lo=falloc(c->vocab);
             w_matmul(lo,mix,&m->lm_head,1);
+            }
             if(g_lfp) fwrite(lo,sizeof(float),(size_t)c->vocab,g_lfp);
             if(g_k3_val_lfp) fwrite(lo,sizeof(float),(size_t)c->vocab,g_k3_val_lfp);
+            if(echo_on){
+                if(t==0) k3_echo(g_echo_id,pos0,ids[0],
+                                 g_echo_carry_ok?g_echo_carry:NULL,c->vocab,g_echo_k);
+                if(t+1<C) k3_echo(g_echo_id,pos0+t+1,ids[t+1],lo,c->vocab,g_echo_k);
+                else if(g_echo_carry){
+                    memcpy(g_echo_carry,lo,(size_t)c->vocab*sizeof(float));
+                    g_echo_carry_ok=1;
+                }
+            }
             if(t==C-1) logits=lo; else free(lo);
         }
         m->t_head+=now_s()-t0;
     }
     /* record what was just fed, at the positions it went to (kv_prefix.h) */
     if(!cancelled||!*cancelled) kv_prefix_record(&m->kvp,ids,pos0,C);
-#ifdef COLI_VULKAN
-    if(g_vk_up_auto&&C==1&&vk_step_t0>0.0)
-        g_vk_step_ema=coli_v4_hybrid_ema(g_vk_step_ema,now_s()-vk_step_t0);
-#endif
     free(hidden);free(bres);free(mix);
+#ifdef COLI_VULKAN
+    free(fin);free(dev_last);
+#endif
     return logits;
 }
 
@@ -2246,8 +3254,66 @@ static float *step_chunk(Model *m, const int *ids, int pos0, int C){
     return step_chunk_ex(m,ids,pos0,C,NULL,NULL,NULL);
 }
 
+/* ---- several conversations at once (KV_SLOTS>1, serve_mux) ------------------- */
+static void k3_seq_swap(Model *m, K3Seq *q){
+#define K3_SEQ_SWAP(T,a,b) do{ T t_=(a); (a)=(b); (b)=t_; }while(0)
+    K3_SEQ_SWAP(float**,m->kstate,q->kstate); K3_SEQ_SWAP(float**,m->cwq,q->cwq);
+    K3_SEQ_SWAP(float**,m->cwk,q->cwk); K3_SEQ_SWAP(float**,m->cwv,q->cwv);
+    K3_SEQ_SWAP(float**,m->Lc,q->Lc); K3_SEQ_SWAP(float**,m->Rc,q->Rc);
+    K3_SEQ_SWAP(int,m->max_t,q->max_t); K3_SEQ_SWAP(kv_prefix,m->kvp,q->kvp);
+    if(!q->Ic&&!(q->Ic=calloc(m->c.n_layers,sizeof(float*)))){ fprintf(stderr,"[serve] out of memory\n"); exit(1); }   /* slot 0's place */
+    for(int i=0;i<m->c.n_layers;i++) K3_SEQ_SWAP(float*,m->L[i].m.Ic,q->Ic[i]);
+#undef K3_SEQ_SWAP
+}
+/* A conversation's recurrent state of its own; its MLA caches come with its first
+ * request (prepare_request_state's kv_alloc), as the Model's do. */
+static void k3_seq_alloc(Model *m, K3Seq *q){
+    Cfg *c=&m->c; int P=c->kda_proj;
+    memset(q,0,sizeof *q);
+    q->kstate=calloc(c->n_layers,sizeof(float*)); q->cwq=calloc(c->n_layers,sizeof(float*));
+    q->cwk=calloc(c->n_layers,sizeof(float*)); q->cwv=calloc(c->n_layers,sizeof(float*));
+    q->Ic=calloc(c->n_layers,sizeof(float*));
+    for(int i=0;i<c->n_layers;i++) if(m->L[i].kda&&m->kstate[i]){
+        q->kstate[i]=afcalloc((int64_t)c->kda_heads*c->kda_hd*c->kda_hd);
+        q->cwq[i]=afcalloc((int64_t)P*c->conv_k);
+        q->cwk[i]=afcalloc((int64_t)P*c->conv_k);
+        q->cwv[i]=afcalloc((int64_t)P*c->conv_k);
+    }
+}
+
+/* One decode step of several conversations: row s is the token ids[s] at
+ * rows[s].pos of the conversation rows[s].seq, every conversation parked. The
+ * matrices, the routed experts and lm_head run once over the S rows; the KDA and MLA
+ * read and write each row's own state (m->mux_rows). The CPU kernels give a row the
+ * same bits whatever S is, so each conversation gets the logits it would alone. */
+static float *k3_step_rows(Model *m, const K3Row *rows, const int *ids, int S){
+    Cfg *c=&m->c; int D=c->hidden;
+    int nbmax=(c->n_layers+c->res_bs-1)/c->res_bs, nb=0;
+    float *hidden=falloc((int64_t)S*D), *bres=falloc((int64_t)S*nbmax*D);
+    k3_embed(m,ids,0,S,hidden);
+    m->mux_rows=rows;
+    k3_layers_forward_range(m,hidden,bres,&nb,0,S,0,c->n_layers,NULL,NULL,NULL);
+    m->mux_rows=NULL;
+    float *mix=falloc((int64_t)S*D), *logits=falloc((int64_t)S*c->vocab);
+    double t0=now_s();
+    for(int t=0;t<S;t++){
+        res_mix(mix+(int64_t)t*D,hidden+(int64_t)t*D,bres+(int64_t)t*nbmax*D,nb,D,m->out_sw,c->eps);
+        rmsnorm_(mix+(int64_t)t*D,mix+(int64_t)t*D,m->final_norm,D,c->eps);
+    }
+    w_matmul(logits,mix,&m->lm_head,S);
+    m->t_head+=now_s()-t0;
+    for(int t=0;t<S;t++) kv_prefix_record(&rows[t].seq->kvp,ids+t,rows[t].pos,1);
+    free(hidden); free(bres); free(mix);
+    return logits;
+}
+
+#include "coli_kv_plan.h"   /* the KV cache for the whole context at once (COLI_KV_PLAN) */
 static void kv_alloc(Model *m, int max_t){
     Cfg *c=&m->c;
+    {   /* planned (coli_kv_plan.h): the whole context (K3_MAXT) at the first, where the RAM holds it */
+        int top=getenv("K3_MAXT")?atoi(getenv("K3_MAXT")):8192;
+        if(max_t<top && coli_kv_plan_host((double)top*c->n_layers*(c->kv_lora+c->qk_rope)*4.0,compat_mem_available_gb()*1e9)) max_t=top;
+    }
     /* Serve calls this once per request, and it used to calloc Lc/Rc over the
      * old pointers without freeing them: n_layers x max_t x (kv_lora +
      * qk_rope) floats leaked every turn, hundreds of MB over a conversation on
@@ -2285,11 +3351,13 @@ static void kv_alloc(Model *m, int max_t){
 
     /* the record describes those same positions, so it survives with them */
     if(!kv_prefix_grow(&m->kvp,max_t,keep)) kv_prefix_clear(&m->kvp);
-    /* DSA indexer cache — only for full layers (idx_type=1) */
+    /* the DSA indexer's keys (K3.1's dsa_layers) grow the same way: the positions kept stay */
     for(int i=0;i<c->n_layers;i++){
         Mla *a=&m->L[i].m;
-        if(c->index_hd > 0 && c->idx_type[i] && k3_dsa_indexer_on()){
-            a->Ic = falloc((int64_t)max_t * c->index_hd);
+        if(c->index_hd > 0 && c->idx_type[i]){
+            float *ic = falloc((int64_t)max_t * c->index_hd);
+            if(keep && a->Ic) memcpy(ic, a->Ic, (size_t)keep*c->index_hd*sizeof(float));
+            free(a->Ic); a->Ic = ic;
         }
     }
 }
@@ -2304,7 +3372,8 @@ static int sample_prob_desc(const void *a,const void *b){
     return d>0?1:d<0?-1:0;
 }
 static int sample_tok(const float *lo, int V, float temp, float top_p){
-    if(temp<=0.f){ int b=0; for(int i=1;i<V;i++) if(lo[i]>lo[b]) b=i; return b; }
+    coli_logit_dump(lo, V);
+    if(temp<=0.f) return argmax_first(lo, V);
     SampleProb *rank=malloc((size_t)V*sizeof(SampleProb)); float mx=lo[0];
     if(!rank){ fprintf(stderr,"OOM sampling\n"); exit(1); }
     for(int i=1;i<V;i++) if(lo[i]>mx) mx=lo[i];
@@ -2330,7 +3399,8 @@ static int sample_tok(const float *lo, int V, float temp, float top_p){
  * (K3_THINK=0 opens <response> directly = non-thinking mode). The model then
  * closes think, opens response, and finishes with <|end_of_msg|> (the eos). */
 typedef struct { Tok *T; int *ids; int n, cap;
-                 int sp_open, sp_close, sp_sep, sp_eom; } ChatB;
+                 int sp_open, sp_close, sp_sep, sp_eom;
+                 int cont; } ChatB;   /* cont: the final turn was left open (continuation) */
 static void cb_special(ChatB *b, int id){
     if(b->n>=b->cap){ fprintf(stderr,"chat prompt too long\n"); exit(1); }
     b->ids[b->n++]=id;
@@ -2358,7 +3428,7 @@ static int chat_build(Tok *T, const char *sys, const char *user, int thinking,
                       int *ids, int cap, int *sp){
     ChatB b={T,ids,0,cap,
         chat_special(T,"<|open|>"), chat_special(T,"<|close|>"),
-        chat_special(T,"<|sep|>"),  chat_special(T,"<|end_of_msg|>")};
+        chat_special(T,"<|sep|>"),  chat_special(T,"<|end_of_msg|>"), 0};
     if(b.sp_open<0||b.sp_close<0||b.sp_sep<0||b.sp_eom<0){
         fprintf(stderr,"chat: XTML special tokens not in tokenizer.json\n"); exit(1); }
     sp[0]=b.sp_open; sp[1]=b.sp_close; sp[2]=b.sp_sep; sp[3]=b.sp_eom;
@@ -2435,7 +3505,7 @@ static int chat_build_wire(Tok *T, const char *wire, int nwire, int *thinking,
                            int *ids, int cap, int *sp){
     ChatB b={T,ids,0,cap,
         chat_special(T,"<|open|>"), chat_special(T,"<|close|>"),
-        chat_special(T,"<|sep|>"),  chat_special(T,"<|end_of_msg|>")};
+        chat_special(T,"<|sep|>"),  chat_special(T,"<|end_of_msg|>"), 0};
     /* -2, not -1: the caller must be able to tell a bad payload from a snapshot
      * whose tokenizer has no XTML tokens. Serve reported both as "invalid K3
      * chat payload", which sent at least one user hunting through a request
@@ -2449,6 +3519,7 @@ static int chat_build_wire(Tok *T, const char *wire, int nwire, int *thinking,
     while(p<end){
         const char *nl=memchr(p,'\n',(size_t)(end-p));
         if(!nl) return -1;
+        if(b.cont && *p!='G') return -1;  /* the open final turn must be last; only G may follow */
         if(*p=='G'){
             int v=0;
             if(sscanf(p,"G %d",&v)!=1) return -1;
@@ -2462,6 +3533,25 @@ static int chat_build_wire(Tok *T, const char *wire, int nwire, int *thinking,
             memcpy(reason,nl+1,(size_t)nr); reason[nr]=0;
             memcpy(text,nl+1+nr,(size_t)nt); text[nt]=0;
             chat_assistant(&b,reason,text);
+            free(reason); free(text); p=nl+1+nr+nt; continue;
+        }
+        if(*p=='C'){                /* continuation: the FINAL assistant turn, left OPEN.
+                                     * C <reason-len> <text-len>\n<reason><text> -- the same
+                                     * body as A, but rendered as the trailing open turn (no
+                                     * <|close|>, no <|end_of_msg|>, and the caller appends no
+                                     * fresh generation cue). An old engine has no 'C' record:
+                                     * it falls to the 'M' branch below, fails to parse, and
+                                     * rejects the payload -- fail-closed, never miswired. */
+            int nr=-1, nt=-1;
+            if(sscanf(p,"C %d %d",&nr,&nt)!=2||nr<0||nt<0||nl+1+nr+nt>end) return -1;
+            char *reason=malloc((size_t)nr+1), *text=malloc((size_t)nt+1);
+            if(!reason||!text){ fprintf(stderr,"OOM chat continuation\n"); exit(1); }
+            memcpy(reason,nl+1,(size_t)nr); reason[nr]=0;
+            memcpy(text,nl+1+nr,(size_t)nt); text[nt]=0;
+            cb_open(&b,"message","assistant");
+            if(nr){ cb_open(&b,"think",NULL); cb_text(&b,reason); cb_close(&b,"think"); }
+            cb_open(&b,"response",NULL); cb_text(&b,text);   /* OPEN: no close, no eom */
+            b.cont=1;
             free(reason); free(text); p=nl+1+nr+nt; continue;
         }
         if(*p=='Y'){                /* typed system message (#1143): tool-declare / tool-choice */
@@ -2561,8 +3651,10 @@ static int chat_build_wire(Tok *T, const char *wire, int nwire, int *thinking,
         chat_message(&b,r,text,!strcmp(r,"assistant"));
         free(text); p=nl+1+nb;
     }
-    cb_open(&b,"message","assistant");
-    cb_open(&b,*thinking?"think":"response",NULL);
+    if(!b.cont){                 /* a continuation already emitted the open final turn */
+        cb_open(&b,"message","assistant");
+        cb_open(&b,*thinking?"think":"response",NULL);
+    }
     return b.n;
 }
 
@@ -2573,6 +3665,7 @@ typedef struct {
     float temp, top_p;
     char *payload;
     int plen;
+    int logprobs, pin;   /* SUBMIT logprobs=k / pin=1 */
 } ServeReq;
 
 static const ColiServeWireProfile kimi_wire={
@@ -2586,6 +3679,12 @@ static const ColiServeWireProfile kimi_wire={
 static void model_state_reset(Model *m){
     Cfg *c=&m->c;
     kv_prefix_clear(&m->kvp);   /* the record describes the state we are dropping */
+#ifdef COLI_VULKAN
+    k3c_host_wrote(m,1);        /* the dense chain's copy is zeros too, its MLA rows gone */
+#endif
+#ifdef COLI_CUDA
+    k3u_host_wrote(m,1);        /* the CUDA chain's too */
+#endif
     for(int i=0;i<c->n_layers;i++){
         if(m->L[i].kda){
             memset(m->kstate[i],0,(size_t)c->kda_heads*c->kda_hd*c->kda_hd*sizeof(float));
@@ -2615,7 +3714,7 @@ static void model_state_reset(Model *m){
             if(m->Lc && m->Lc[i]) free(m->Lc[i]);
             if(m->Rc && m->Rc[i]) free(m->Rc[i]);
             Mla *a=&m->L[i].m;
-            if(c->index_hd > 0 && c->idx_type[i] && a->Ic) free(a->Ic);
+            if(c->index_hd > 0 && c->idx_type[i] && a->Ic){ free(a->Ic); a->Ic=NULL; }   /* kv_alloc grows it */
         }
         if(m->Lc) free(m->Lc);
         if(m->Rc) free(m->Rc);
@@ -2650,8 +3749,16 @@ typedef struct {
     int pos;            /* state covers ids[0..pos-1] */
     int *fed;           /* own copy of those ids */
     float *blob;        /* packed kstate + cwq/cwk/cwv of every KDA layer */
+    float *logit;       /* logit dell'ultima posizione coperta: predice il primo
+                         * token fresco. Allocato solo per le foto chieste con
+                         * SUBMIT pin=1, che sono le uniche a cui serve. */
+    int pinned;         /* foto chiesta con pin=1: una foto ordinaria non la
+                         * sfratta. Senza questo, con un solo slot la foto di
+                         * fine risposta cancella quella del prompt e ogni
+                         * opzione del menu rifa tutto da capo -- misurato. */
     uint64_t used;      /* LRU stamp */
 } K3Ckpt;
+static const float *g_k3_restored_logit=NULL;   /* logit della foto appena rimessa */
 static K3Ckpt g_k3_ckpt[K3_CKPT_MAX];
 static uint64_t g_k3_ckpt_clock=0;
 
@@ -2674,6 +3781,12 @@ static double k3_ckpt_reserve_gb(const Model *m, int slots){
 
 static void k3_ckpt_copy(float *blob, Model *m, int to_blob){
     Cfg *c=&m->c; size_t o=0;
+#ifdef COLI_VULKAN
+    if(to_blob) k3c_sync_host(m);   /* the dense chain may hold the newest state */
+#endif
+#ifdef COLI_CUDA
+    if(to_blob) k3u_sync_host(m);   /* the CUDA chain may */
+#endif
     size_t ks=(size_t)c->kda_heads*c->kda_hd*c->kda_hd;
     size_t cw=(size_t)c->kda_proj*c->conv_k;
     for(int i=0;i<c->n_layers;i++) if(m->L[i].kda){
@@ -2746,7 +3859,7 @@ static int k3_ckpt_slot_full(const K3Ckpt *k){
     return g_k3_ckpt_dir ? k->pos>0 : k->blob!=NULL;
 }
 
-static void k3_ckpt_save(Model *m){
+static void k3_ckpt_save(Model *m, const float *logit){
     if(g_k3_ckpt_slots<1) return;
     int pos=m->kvp.len;
     if(pos<1||m->kvp.tainted||!m->kvp.fed) return;
@@ -2754,13 +3867,21 @@ static void k3_ckpt_save(Model *m){
         K3Ckpt *k=&g_k3_ckpt[s];
         if(k3_ckpt_slot_full(k)&&k->pos==pos&&
            !memcmp(k->fed,m->kvp.fed,(size_t)pos*sizeof(int))){
+            if(logit){
+                if(!k->logit) k->logit=(float*)malloc((size_t)m->c.vocab*sizeof(float));
+                if(k->logit) memcpy(k->logit,logit,(size_t)m->c.vocab*sizeof(float));
+                k->pinned=1;
+            }
             k->used=++g_k3_ckpt_clock; return; }
     }
-    int victim=0;
+    int victim=-1;
     for(int s=0;s<g_k3_ckpt_slots;s++){
-        if(!k3_ckpt_slot_full(&g_k3_ckpt[s])){ victim=s; break; }
-        if(g_k3_ckpt[s].used<g_k3_ckpt[victim].used) victim=s;
+        K3Ckpt *cand=&g_k3_ckpt[s];
+        if(!logit&&cand->pinned) continue;        /* una foto ordinaria non la tocca */
+        if(!k3_ckpt_slot_full(cand)){ victim=s; break; }
+        if(victim<0||cand->used<g_k3_ckpt[victim].used) victim=s;
     }
+    if(victim<0) return;                          /* tutte chieste: la foto ordinaria si salta */
     K3Ckpt *k=&g_k3_ckpt[victim];
     if(!g_k3_ckpt_dir&&!k->blob){
         k->blob=malloc(k3_ckpt_blob_floats(m)*sizeof(float));
@@ -2773,14 +3894,36 @@ static void k3_ckpt_save(Model *m){
     if(g_k3_ckpt_dir){
         if(!k3_ckpt_disk_write(m,victim,pos)){ k->pos=0; return; }
     } else k3_ckpt_copy(k->blob,m,1);
+    if(logit){
+        if(!k->logit) k->logit=(float*)malloc((size_t)m->c.vocab*sizeof(float));
+        if(k->logit) memcpy(k->logit,logit,(size_t)m->c.vocab*sizeof(float));
+    } else { free(k->logit); k->logit=NULL; }
+    k->pinned = logit ? 1 : 0;
     k->pos=pos; k->used=++g_k3_ckpt_clock;
     if(getenv("K3_PREFIX_LOG"))
         fprintf(stderr,"[K3-CKPT] saved pos=%d slot=%d\n",pos,victim);
 }
 
+/* I logit di una foto che copre ESATTAMENTE `pos` token di questo prompt,
+ * senza rimettere niente. Serve quando il riuso vivo ha gia portato lo stato
+ * dove serve: la foto non va ripristinata, ma i suoi logit restano l'unico
+ * predittore del primo token fresco, e senza quelli la prima posizione
+ * dell'opzione esce senza logprob. */
+static const float *k3_ckpt_logit_at(const int *ids, int pos){
+    if(g_k3_ckpt_slots<1||pos<1) return NULL;
+    for(int s=0;s<g_k3_ckpt_slots;s++){
+        const K3Ckpt *k=&g_k3_ckpt[s];
+        if(!k3_ckpt_slot_full(k)||k->pos!=pos||!k->logit) continue;
+        if(memcmp(k->fed,ids,(size_t)pos*sizeof(int))) continue;
+        return k->logit;
+    }
+    return NULL;
+}
+
 /* Deepest valid photo for this prompt; restores it and returns the covered
  * positions (the caller prefills only ids[pos..np)), or 0 when none fits. */
 static int k3_ckpt_restore_best(Model *m, const int *ids, int np){
+    g_k3_restored_logit=NULL;
     if(g_k3_ckpt_slots<1||m->kvp.tainted||!m->kvp.fed) return 0;
     int live=0, lim=m->kvp.len<np?m->kvp.len:np;
     while(live<lim&&m->kvp.fed[live]==ids[live]) live++;
@@ -2792,17 +3935,117 @@ static int k3_ckpt_restore_best(Model *m, const int *ids, int np){
         if(memcmp(k->fed,ids,(size_t)k->pos*sizeof(int))) continue;
         if(best<0||k->pos>g_k3_ckpt[best].pos) best=s;
     }
-    if(best<0) return 0;
+    if(best<0){
+        /* Nessuna foto e servita a questo prompt: se ce n'era una chiesta, ha
+         * smesso di aiutare e si lascia andare, cosi la chat normale ritrova
+         * subito i suoi checkpoint. */
+        for(int s=0;s<g_k3_ckpt_slots;s++) g_k3_ckpt[s].pinned=0;
+        return 0;
+    }
     K3Ckpt *k=&g_k3_ckpt[best];
     if(g_k3_ckpt_dir){
         if(!k3_ckpt_disk_read(m,best,k->pos)){ k->pos=0; return 0; }
     } else k3_ckpt_copy(k->blob,m,0);
     m->kvp.len=k->pos;        /* the record truncates with the state it describes */
+#ifdef COLI_VULKAN
+    k3c_host_wrote(m,0);      /* the dense chain's copy goes up again */
+#endif
+#ifdef COLI_CUDA
+    k3u_host_wrote(m,0);
+#endif
+    g_k3_restored_logit=k->logit;
     k->used=++g_k3_ckpt_clock;
     if(getenv("K3_PREFIX_LOG"))
         fprintf(stderr,"[K3-CKPT] restored pos=%d of %d prompt tokens "
                        "(recompute %d)\n",k->pos,np,np-k->pos);
     return k->pos;
+}
+
+/* A short request between two turns of the conversation (park.h): every KDA layer's state
+ * whole, and the MLA rows and index keys of the positions the request may write. The MLA
+ * arrays stay (grown first, keeping the conversation, when the request asks for more
+ * positions): a query reads only the rows of positions at or before its own, so the
+ * conversation's further rows wait untouched, and only the KDA state starts over. The next
+ * request brings them back, keeps them parked or drops them (k3_park_decide); the chains read
+ * the state and the rows from the host. */
+#define K3_PARK_SPEC 16   /* the rows a verify writes past the tokens that stand */
+static ColiPark g_k3_park;
+static ColiParkPart *k3_park_parts(Model *m, int *n_out){
+    Cfg *c=&m->c; int n=0;
+    ColiParkPart *p=malloc(sizeof *p*((size_t)c->n_layers*4));
+    if(!p){ *n_out=0; return NULL; }
+    size_t ks=(size_t)c->kda_heads*c->kda_hd*c->kda_hd*sizeof(float), cw=(size_t)c->kda_proj*c->conv_k*sizeof(float);
+    for(int i=0;i<c->n_layers;i++){
+        if(m->L[i].kda){
+            p[n++]=coli_park_whole(m->kstate[i],ks); p[n++]=coli_park_whole(m->cwq[i],cw);
+            p[n++]=coli_park_whole(m->cwk[i],cw);    p[n++]=coli_park_whole(m->cwv[i],cw);
+        } else {
+            Mla *a=&m->L[i].m;
+            p[n++]=coli_park_rows(m->Lc?m->Lc[i]:NULL,(size_t)c->kv_lora*sizeof(float),m->max_t);
+            p[n++]=coli_park_rows(m->Rc?m->Rc[i]:NULL,(size_t)c->qk_rope*sizeof(float),m->max_t);
+            p[n++]=coli_park_rows(c->index_hd>0&&c->idx_type[i]?a->Ic:NULL,(size_t)c->index_hd*sizeof(float),m->max_t);
+        }
+    }
+    *n_out=n;
+    return p;
+}
+/* A request beside a parked conversation starts over without freeing anything: the KDA state
+ * from zero, the record cleared, the chains told; the MLA rows past the ones kept apart are the
+ * conversation's, and a query reads only the rows of positions at or before its own */
+static void k3_park_start_over(Model *m){
+    Cfg *c=&m->c;
+    kv_prefix_clear(&m->kvp);
+#ifdef COLI_VULKAN
+    k3c_host_wrote(m,1);
+#endif
+#ifdef COLI_CUDA
+    k3u_host_wrote(m,1);
+#endif
+    for(int i=0;i<c->n_layers;i++) if(m->L[i].kda){
+        memset(m->kstate[i],0,(size_t)c->kda_heads*c->kda_hd*c->kda_hd*sizeof(float));
+        memset(m->cwq[i],0,(size_t)c->kda_proj*c->conv_k*sizeof(float));
+        memset(m->cwk[i],0,(size_t)c->kda_proj*c->conv_k*sizeof(float));
+        memset(m->cwv[i],0,(size_t)c->kda_proj*c->conv_k*sizeof(float));
+    }
+}
+/* 1 when the conversation is parked and only the KDA state started over */
+static int k3_park(Model *m, int np, int max_t){
+    int n=g_k3_mux_slots==1&&m->Lc ? coli_park_rows_for(&g_k3_park,&m->kvp,m->kvp.len,np,max_t-np-8,K3_PARK_SPEC) : 0, k=0;
+    if(!n) return 0;
+    kv_alloc(m,max_t);   /* grown now, keeping the conversation's rows, so the bases kept apart stay */
+#ifdef COLI_VULKAN
+    k3c_sync_host(m);    /* the dense chain may hold the newest recurrent state */
+#endif
+#ifdef COLI_CUDA
+    k3u_sync_host(m);
+#endif
+    ColiParkPart *p=k3_park_parts(m,&k);
+    int ok=p&&coli_park_save(&g_k3_park,&m->kvp,m->kvp.len,p,k,n);
+    free(p);
+    if(!ok) return 0;
+    k3_park_start_over(m);
+    return 1;
+}
+static void k3_unpark(Model *m){
+    if(!g_k3_park.on) return;
+    int k=0, len=m->kvp.len;
+    ColiParkPart *p=k3_park_parts(m,&k);
+    if(p&&coli_park_restore(&g_k3_park,&m->kvp,&len,m->kvp.len,K3_PARK_SPEC,p,k)){
+#ifdef COLI_VULKAN
+        k3c_host_rewrote(m);
+#endif
+#ifdef COLI_CUDA
+        k3u_host_rewrote(m);
+#endif
+    } else coli_park_free(&g_k3_park);
+    free(p);
+}
+/* the next request decides a conversation the last one parked (park.h, #2703): back, kept or
+ * dropped, before prepare_request_state grows or frees the arrays */
+static void k3_park_decide(Model *m, const int *ids, int np, int max_t){
+    int d=coli_park_decide(&g_k3_park,&m->kvp,ids,np,max_t-np-8,K3_PARK_SPEC);
+    if(d>0) k3_unpark(m);
+    else if(d<0) coli_park_free(&g_k3_park);
 }
 
 /* Decide reuse before changing the state it describes. A miss discards the
@@ -2815,15 +4058,12 @@ static int prepare_request_state(Model *m, const int *ids, int np, int max_t){
     /* Divergent prompt: before surrendering to a full reset, try the
      * checkpoint pool (a no-op unless COLI_K3_CKPT enabled it). */
     if(!reuse) reuse=k3_ckpt_restore_best(m,ids,np);
-    if(!reuse) model_state_reset(m);
+    if(!reuse){
+        if(g_k3_park.on){ kv_alloc(m,max_t); k3_park_start_over(m); }   /* kept parked from the last request */
+        else if(!k3_park(m,np,max_t)) model_state_reset(m);   /* a short request keeps the conversation (k3_park_decide) */
+    }
     kv_alloc(m,max_t);
     return reuse;
-}
-
-static int serve_stdin_readable(void){
-    /* Windows non ha fd_set/select in questa forma: la build falliva del tutto.
-     * La versione portabile (con i fix #139/#195) vive in compat.h, incluso via st.h. */
-    return coli_stdin_readable();
 }
 
 static int serve_read_req(FILE *in, FILE *out, ServeReq *q, const char *active){
@@ -2853,6 +4093,7 @@ static int serve_read_req(FILE *in, FILE *out, ServeReq *q, const char *active){
     }
     snprintf(q->id,sizeof(q->id),"%s",command.id);
     q->max_tok=command.max_tokens; q->temp=command.temperature; q->top_p=command.top_p;
+    q->logprobs=command.logprobs; q->pin=command.pin;
     q->payload=(char*)coli_serve_command_take_payload(&command);
     q->plen=(int)command.payload_bytes;
     coli_serve_command_dispose(&command);
@@ -2866,7 +4107,7 @@ typedef struct { const char *active; int fatal; } K3ServePoll;
 static int k3_serve_poll_cancel(void *context){
     K3ServePoll *poll=context;
     int cancelled=0;
-    while(serve_stdin_readable()){
+    while(coli_stdin_readable()){
         ServeReq queued={0}; int r=serve_read_req(stdin,stdout,&queued,poll->active);
         if(r<0){ if(r==-2) poll->fatal=1; return 1; }
         if(r==1) cancelled=1;
@@ -2889,6 +4130,16 @@ static void serve_data(const char *id, const char *p, int n){
     coli_serve_write_data(stdout,id,p,(size_t)n);
 }
 
+/* Coda del canale logprobs sul frame DATA. La riempie il ciclo di decodifica
+ * per il token appena campionato; resta vuota per chi non ha chiesto nulla,
+ * e allora il frame e quello di sempre, byte per byte. */
+static char g_lp_tail[1024];
+static void serve_data_maybe_lp(const char *id, const char *p, int n){
+    if(n<=0) return;
+    if(g_lp_tail[0]) coli_serve_write_data_lp(stdout,id,p,(size_t)n,g_lp_tail);
+    else coli_serve_write_data(stdout,id,p,(size_t)n);
+}
+
 static void serve_tool(const char *id, const char *p, int n){
     if(n<0) return;
     coli_serve_write_tool(stdout,id,p,(size_t)n);
@@ -2898,8 +4149,8 @@ static void serve_tool(const char *id, const char *p, int n){
  * Same stdout lines colibri.c emits for the web dashboard's Brain tab; the
  * gateway parses them, nothing else does. Rows are the sparse layers, columns
  * the experts. EMAP: one byte per expert as two hex digits, tier<<6 | heat
- * (tier 1 = resident in the layer cache, heat 0: this engine keeps no usage
- * counter). Printed once after READY and again after every turn, because
+ * (tier 1 = resident in the layer cache, 2 = on the Vulkan device, heat 0:
+ * this engine keeps no usage counter). Printed once after READY and again after every turn, because
  * the cache fills as the turn runs. HITS: one bit per expert routed in the
  * turn, packed 8 per hex pair, printed after DONE next to PROF. */
 static void serve_emap(Model *m){
@@ -2909,7 +4160,7 @@ static void serve_emap(Model *m){
     for(int i=0;i<c->n_layers;i++){
         if(!m->L[i].sparse) continue;
         for(int e=0;e<E;e++){
-            int b=(slot_indexed(m,i,e)?1:0)<<6;
+            int b=(XT(resident)(i,e)?2:slot_indexed(m,i,e)?1:0)<<6;
             hex[w++]="0123456789abcdef"[b>>4]; hex[w++]="0123456789abcdef"[b&15];
         }
     }
@@ -2932,7 +4183,155 @@ static void serve_hits(Model *m){
     printf("HITS %d %d %s\n",rows,E,hex); fflush(stdout); free(hex); free(bm);
 }
 
-static int serve_one(Model *m, Tok *T, ServeReq *q){
+/* When a request's prefill began, and the counters then: DONE and PROF report its share. */
+typedef struct { double t0, a0, e0, d0, h0; uint64_t hit0, miss0; } K3ReqClock;
+/* What a request's decoding needs from its start: the chat framing it was given. */
+typedef struct { int chat, thinking, sp[4]; } K3ReqChat;
+
+/* A request's prompt into the state the Model holds: its tokens (plain or K3CHAT1),
+ * the budget, ACCEPT, the prefix reuse and the photos, the prefill and its
+ * read-out. 1 with the prompt's ids and the logits after it; 0 when the request ended
+ * here, its ERROR written; -1 when the input is gone. poll: read CANCEL during the
+ * prefill (a lone serve), NULL to leave every command for later (serve_mux). */
+/* ---- every prompt read, kept by content for later requests (prefix_store.h) -----------------
+ * The KDA recurrence cannot be wound back: the slot resumes only from the end of what it holds, or
+ * (COLI_K3_CKPT) from a photo of the state whose rows must still be in the slot. An agent's new
+ * conversation on the same system prompt read its whole prompt again; so did a conversation back
+ * after another took the slot, or on another slot. The store keeps the MLA layers' latent and rope
+ * rows and indexer keys in blocks named by their tokens, shared by every prompt that starts with
+ * them, and checkpoints of the KDA layers' states and convolution windows (about 434 MB on the
+ * released checkpoint) where a prompt's messages start (after a <|end_of_msg|>) and where a turn
+ * ends. A request takes the deepest checkpoint its prompt starts
+ * with when it reaches further than the slot. COLI_PREFIX_STORE=0 or COLI_KV_PREFIX=0 off;
+ * COLI_PREFIX_STORE_MB, COLI_PREFIX_STORE_BLOCK as on qwen36. Not for a pin or a read-out. */
+#include "prefix_store.h"
+static ColiPrefixStore g_k3_ps;
+static int g_k3_ps_init;
+static int k3_ps_on(void){
+    if(!g_k3_ps_init){
+        const char *e=getenv("COLI_KV_PREFIX");
+        g_k3_ps_init=1;
+        coli_ps_init_env(&g_k3_ps,e&&*e=='0',k3_mem_avail()*1024.0);
+    }
+    return g_k3_ps.on;
+}
+/* the store's budget, decided when the engine plans its RAM: a tier's host pool leaves it (ram_later) */
+static size_t k3_ps_plan(void){ k3_ps_on(); return g_k3_ps.on?g_k3_ps.budget:0; }
+/* the MLA layers' latent and rope rows and indexer keys, by position */
+static int k3_ps_parts(Model *m, ColiPsPart *parts){
+    Cfg *c=&m->c; int n=0;
+    for(int i=0;i<c->n_layers;i++){
+        if(m->L[i].kda) continue;
+        parts[n++]=(ColiPsPart){m->Lc?m->Lc[i]:NULL,(size_t)c->kv_lora*sizeof(float),m->max_t,1,0,1};
+        parts[n++]=(ColiPsPart){m->Rc?m->Rc[i]:NULL,(size_t)c->qk_rope*sizeof(float),m->max_t,1,0,1};
+        if(c->index_hd>0&&c->idx_type[i])
+            parts[n++]=(ColiPsPart){m->L[i].m.Ic,(size_t)c->index_hd*sizeof(float),m->max_t,1,0,1};
+    }
+    return n;
+}
+typedef struct { float **ks, **cq, **ck, **cv; int n_layers; } K3PsState;
+static void k3_ps_state_free(void *v){
+    K3PsState *x=(K3PsState*)v;
+    if(!x) return;
+    for(int i=0;i<x->n_layers;i++){
+        if(x->ks) free(x->ks[i]); if(x->cq) free(x->cq[i]);
+        if(x->ck) free(x->ck[i]); if(x->cv) free(x->cv[i]);
+    }
+    free(x->ks); free(x->cq); free(x->ck); free(x->cv); free(x);
+}
+/* the KDA layers' states and convolution windows, between the Model and a checkpoint */
+static K3PsState *k3_ps_state_save(Model *m, size_t *bytes){
+    Cfg *c=&m->c; const int L=c->n_layers;
+    const size_t ks=(size_t)c->kda_heads*c->kda_hd*c->kda_hd*sizeof(float), cw=(size_t)c->kda_proj*c->conv_k*sizeof(float);
+    K3PsState *x=(K3PsState*)calloc(1,sizeof *x);
+    if(!x) return NULL;
+    x->n_layers=L;
+    int ok=(x->ks=(float**)calloc((size_t)L,sizeof(float*)))&&(x->cq=(float**)calloc((size_t)L,sizeof(float*)))&&
+           (x->ck=(float**)calloc((size_t)L,sizeof(float*)))&&(x->cv=(float**)calloc((size_t)L,sizeof(float*)));
+    *bytes=sizeof *x;
+    for(int i=0;ok&&i<L;i++){
+        if(!m->L[i].kda) continue;
+        ok=(x->ks[i]=(float*)malloc(ks))&&(x->cq[i]=(float*)malloc(cw))&&(x->ck[i]=(float*)malloc(cw))&&(x->cv[i]=(float*)malloc(cw));
+        if(!ok) break;
+        memcpy(x->ks[i],m->kstate[i],ks); memcpy(x->cq[i],m->cwq[i],cw);
+        memcpy(x->ck[i],m->cwk[i],cw);    memcpy(x->cv[i],m->cwv[i],cw);
+        *bytes+=ks+3*cw;
+    }
+    if(!ok){ k3_ps_state_free(x); return NULL; }
+    return x;
+}
+/* ids[0, P) as the Model holds them now, with its KDA state (the chains' newest first) */
+static void k3_ps_save(Model *m, const int *ids, int P){
+    if(!k3_ps_on()||P<g_k3_ps.B||m->kvp.tainted||m->kvp.len!=P||!m->Lc) return;
+#ifdef COLI_VULKAN
+    k3c_sync_host(m);
+#endif
+#ifdef COLI_CUDA
+    k3u_sync_host(m);
+#endif
+    ColiPsPart *parts=(ColiPsPart*)malloc((size_t)3*m->c.n_layers*sizeof *parts+1);
+    if(!parts) return;
+    const int np=k3_ps_parts(m,parts);
+    size_t sb=0;
+    K3PsState *st=k3_ps_state_save(m,&sb);
+    if(st) coli_ps_save(&g_k3_ps,ids,P,parts,np,st,sb,k3_ps_state_free,k3_mem_avail()*1024.0);
+    free(parts);
+}
+/* The deepest prefix the store holds of ids[0, np), when it reaches past `held` positions: its rows
+ * and state put back, the record and the chains told (the caches already sized for the request).
+ * The positions now held; 0 when nothing. */
+static int k3_ps_take(Model *m, const int *ids, int np, int held){
+    if(!k3_ps_on()||np<2||!m->Lc) return 0;
+    Cfg *c=&m->c;
+    ColiPsPart *parts=(ColiPsPart*)malloc((size_t)3*c->n_layers*sizeof *parts+1);
+    if(!parts) return 0;
+    const int nparts=k3_ps_parts(m,parts);
+    if(!coli_ps_layout(&g_k3_ps,parts,nparts)){ free(parts); return 0; }
+    ColiPsHit h;
+    const int P=coli_ps_lookup(&g_k3_ps,ids,np,np-1,1,&h);
+    const K3PsState *x=P>0&&h.ck>=0?(const K3PsState*)g_k3_ps.ck[h.ck].state:NULL;
+    if(P<=held+coli_ps_min_gain(&g_k3_ps)||!x||x->n_layers!=c->n_layers||!coli_ps_parts_hold(parts,nparts,P)){
+        coli_ps_hit_free(&h); free(parts); return 0;
+    }
+    coli_ps_load(&g_k3_ps,&h,parts,nparts);
+    free(parts);
+    const size_t ks=(size_t)c->kda_heads*c->kda_hd*c->kda_hd*sizeof(float), cw=(size_t)c->kda_proj*c->conv_k*sizeof(float);
+    for(int i=0;i<c->n_layers;i++){
+        if(!m->L[i].kda||!x->ks[i]) continue;
+        memcpy(m->kstate[i],x->ks[i],ks); memcpy(m->cwq[i],x->cq[i],cw);
+        memcpy(m->cwk[i],x->ck[i],cw);    memcpy(m->cwv[i],x->cv[i],cw);
+    }
+    kv_prefix_clear(&m->kvp);
+    kv_prefix_record(&m->kvp,ids,0,P);
+#ifdef COLI_VULKAN
+    k3c_host_rewrote(m);   /* the host's rows and state are the conversation's: the chains read them again */
+#endif
+#ifdef COLI_CUDA
+    k3u_host_rewrote(m);
+#endif
+    if(getenv("K3_PREFIX_LOG")||getenv("COLI_PREFIX_LOG")){
+        fprintf(stderr,"[PREFIX] %d of %d prompt tokens from the store (%d blocks of %d and a checkpoint; the slot held %d)\n",
+                P,np,h.depth,g_k3_ps.B,held);
+        fflush(stderr);
+    }
+    coli_ps_hit_free(&h);
+    return P;
+}
+/* where a prompt read from `from` keeps checkpoints (coli_ps_marks_ex): where its messages start,
+ * the token after one's <|end_of_msg|> (XTML opens tags inside a message too) */
+static int k3_ps_marks(const Tok *T, const int *ids, int np, int from, int *marks){
+    static int eom=-2;
+    if(eom==-2){
+        eom=-1;
+        for(int k=0;k<T->nsp&&eom<0;k++)
+            if(T->sp[k].len==14&&!memcmp(T->sp[k].str,"<|end_of_msg|>",14)) eom=T->sp[k].id;
+    }
+    if(eom<0||!k3_ps_on()) return 0;
+    return coli_ps_marks_ex(ids,np,from,g_k3_ps.B,&eom,1,1,marks);
+}
+
+static int k3_serve_start(Model *m, Tok *T, ServeReq *q, int **ids_out, int *np_out, float **lo_out,
+                          K3ReqClock *clk, K3ReqChat *chatinfo, K3ServePoll *poll){
     int cap=65536, *ids=malloc((size_t)cap*sizeof(int)), np=0;
     if(!ids){ coli_serve_write_error(stdout,q->id,"out of memory"); return 0; }
     int sp[4]={-1,-1,-1,-1}, chat=0, thinking=0;
@@ -2956,12 +4355,24 @@ static int serve_one(Model *m, Tok *T, ServeReq *q){
         np+=tok_encode(T,q->payload,q->plen,ids+np,cap-np);
     }
     int max_ctx=getenv("K3_MAXT")?atoi(getenv("K3_MAXT")):8192;
-    if(np<1||(int64_t)np+q->max_tok>max_ctx){ /* SEC (GHSA-gf38): int64 so np+max_tok can't wrap negative */
-        char message[160];
-        snprintf(message,sizeof(message),
-                 "CONTEXT_EXCEEDED prompt_tokens=%d requested=%d capacity=%d",
-                 np,q->max_tok,max_ctx);
-        coli_serve_write_error(stdout,q->id,message); free(ids); return 0;
+    int budget=coli_serve_budget(np,q->max_tok,max_ctx,q->logprobs>0);
+    if(budget<0){
+        if(np<1){
+            coli_serve_write_error(stdout,q->id,"EMPTY_PROMPT");
+        }else{
+            char message[160];
+            snprintf(message,sizeof(message),
+                     "CONTEXT_EXCEEDED prompt_tokens=%d requested=%d capacity=%d",
+                     np,q->max_tok,max_ctx);
+            coli_serve_write_error(stdout,q->id,message);
+        }
+        free(ids); return 0;
+    }
+    if(budget<q->max_tok){
+        fprintf(stderr,"[serve] max_tokens %d clamped to %d (context %d - prompt %d); "
+                       "raise K3_MAXT for longer answers\n",
+                q->max_tok,budget,max_ctx,np);
+        q->max_tok=budget;
     }
     coli_serve_write_accept(stdout,q->id,np);
     /* Declare the structured sideband before any generated DATA. Even an
@@ -2979,8 +4390,44 @@ static int serve_one(Model *m, Tok *T, ServeReq *q){
      * At least one new token is required, since the state cannot be rewound.
      * Either the reused positions are token-identical or nothing is reused;
      * the emitted tokens are unchanged in both cases. */
+    /* Una richiesta con pin=1 chiede la fotografia anche quando l'operatore non
+     * ha acceso COLI_K3_CKPT: senza almeno uno slot non c'e dove metterla e
+     * ogni opzione rifarebbe il prompt intero. Se la memoria non basta si
+     * resta senza: e un'ottimizzazione, mai il motivo di un errore. */
+    /* Gli scatti utili sono ANNIDATI: le istruzioni, condivise da mille
+     * richieste, e istruzioni+domanda, condivise dalle alternative di una
+     * sola. Con uno solo se ne perde sempre uno e la domanda viene riletta
+     * una volta per opzione. Questo motore il pool ce l'ha gia' (K3Ckpt tiene
+     * il piu' profondo valido); qui si apre solo con quanti slot, con lo
+     * stesso COLI_PIN_SLOTS degli altri. */
+    if(q->pin && g_k3_ckpt_slots<1){
+        int n=coli_pin_slots_wanted(); if(n<1) n=1;
+        if(n>K3_CKPT_MAX) n=K3_CKPT_MAX;
+        g_k3_ckpt_slots=n;
+        fprintf(stderr,"[PIN] %d scatti dello stato ricorrente accesi su richiesta (%.2f GB)\n",
+                n,k3_ckpt_reserve_gb(m,n));
+    }
+    k3_park_decide(m,ids,np,np+q->max_tok+8);   /* a conversation the last request parked: back, kept or dropped */
     int reuse=prepare_request_state(m,ids,np,np+q->max_tok+8);
-    if(getenv("K3_PREFIX_LOG")){
+    /* the prompt the store holds further than the slot does: another conversation's on the same
+     * system prompt, this one's before another took the slot or on another slot (k3_ps_take) */
+    int ps_got=0;
+    if(q->logprobs==0&&!q->pin){ ps_got=k3_ps_take(m,ids,np,reuse); if(ps_got){ reuse=ps_got; g_k3_restored_logit=NULL; } }
+    /* Il riporto per il primo token fresco: i logit salvati con la foto che si
+     * e appena rimessa. Senza foto resta spento e la prima posizione esce con
+     * " nan 0", come deve. */
+    g_echo_k=q->logprobs; g_echo_id=q->id; g_echo_tok=T;
+    g_echo_carry_ok=0;
+    if(q->logprobs>0){
+        if(!g_echo_carry) g_echo_carry=(float*)malloc((size_t)m->c.vocab*sizeof(float));
+        const float *pred = g_k3_restored_logit;
+        if(!pred&&reuse>0) pred=k3_ckpt_logit_at(ids,reuse);
+        if(g_echo_carry&&pred&&reuse>0){
+            memcpy(g_echo_carry,pred,(size_t)m->c.vocab*sizeof(float));
+            g_echo_carry_ok=1;
+        }
+    }
+    if(getenv("K3_PREFIX_LOG")&&!ps_got){
         /* Report the decision either way, with the state behind a "no".
          * "It did not get faster" is otherwise the same observation as
          * "reuse is not wired up" — for a user as much as for a test. */
@@ -2995,33 +4442,60 @@ static int serve_one(Model *m, Tok *T, ServeReq *q){
     }
     int chunk=getenv("K3_CHUNK")?atoi(getenv("K3_CHUNK")):32;
     if(chunk<1) chunk=1; if(chunk>512) chunk=512;
-    double t0=now_s(), a0=m->t_attn, e0=m->t_moe, d0=m->t_eload, h0=m->t_head;
-    uint64_t hit0=m->hits, miss0=m->miss;
+#ifdef COLI_VULKAN
+    { int r=k3c_prefill_rows(m); if(r>0 && !g_lfp) chunk=r; }   /* the chain's chunk from the budget: big MoE steps */
+#endif
+#ifdef COLI_CUDA
+    { int r=k3u_prefill_rows(m); if(r>0 && !g_lfp) chunk=r; }   /* the CUDA chain's */
+#endif
+    clk->t0=now_s(); clk->a0=m->t_attn; clk->e0=m->t_moe; clk->d0=m->t_eload; clk->h0=m->t_head;
+    clk->hit0=m->hits; clk->miss0=m->miss;
     float *lo=NULL;
     /* `i` is the ABSOLUTE position: attention and the MLA Lc/Rc slots are
      * position-indexed, so the loop starts at `reuse`, not at 0. */
     int prefill_cancelled=0;
-    K3ServePoll poll={q->id,0};
-    for(int i=reuse;i<np;i+=chunk){
-        int C=np-i<chunk?np-i:chunk;
-        free(lo); lo=step_chunk_ex(m,ids+i,i,C,k3_serve_poll_cancel,&poll,
+    /* in pieces where its messages start, the state there kept for later requests (k3_ps_save) */
+    int marks[2], nm=q->logprobs==0&&!q->pin?k3_ps_marks(T,ids,np,reuse,marks):0, mk=0;
+    for(int i=reuse;i<np;){
+        const int end=mk<nm?marks[mk]:np;
+        int C=end-i<chunk?end-i:chunk;
+        free(lo); lo=step_chunk_ex(m,ids+i,i,C,poll?k3_serve_poll_cancel:NULL,poll,
                                    &prefill_cancelled);
         if(prefill_cancelled) break;
+        i+=C;
+        if(mk<nm&&i==marks[mk]){ k3_ps_save(m,ids,i); mk++; }
     }
     if(prefill_cancelled){
         free(lo); k3_cancel_unpublished_state(m); free(ids);
-        if(!poll.fatal) coli_serve_write_error(stdout,q->id,"CANCELLED");
-        return poll.fatal?-1:0;
+        if(!poll->fatal) coli_serve_write_error(stdout,q->id,"CANCELLED");
+        return poll->fatal?-1:0;
     }
     /* Turn boundary: the state now covers exactly the prompt. A photo here is
      * what an agentic edit of the NEXT request restores from. */
-    k3_ckpt_save(m);
+    k3_ckpt_save(m, q->pin ? lo : NULL);
+    if(q->pin) fprintf(stderr,"[PIN] stato fotografato a %d token\n",np);
+    g_echo_k=0; g_echo_id=NULL;   /* la lettura riguarda il prefill, non la decodifica */
+    *ids_out=ids; *np_out=np; *lo_out=lo;
+    chatinfo->chat=chat; chatinfo->thinking=thinking; memcpy(chatinfo->sp,sp,sizeof sp);
+    return 1;
+}
+
+static int serve_one(Model *m, Tok *T, ServeReq *q){
+    int *ids=NULL, np=0; float *lo=NULL; K3ReqClock clk; K3ReqChat ci;
+    K3ServePoll poll={q->id,0};
+    int started=k3_serve_start(m,T,q,&ids,&np,&lo,&clk,&ci,&poll);
+    if(started<=0) return started;
+    int chat=ci.chat, thinking=ci.thinking, *sp=ci.sp;
+    double t0=clk.t0, a0=clk.a0, e0=clk.e0, d0=clk.d0, h0=clk.h0;
+    uint64_t hit0=clk.hit0, miss0=clk.miss0;
     int gen=0, limited=1, cancelled=0, xsup=0, xopen=0, xtl=0, xtool=0;
     char buf[512], xtag[320];   /* tool-call open tags carry attributes: call tool="..." index="..." (#1143) */
     double tg=now_s();
     int forwards=1;                       /* the prefill; decode steps are counted where they run */
     for(int s=0;s<q->max_tok&&!cancelled;s++){
         int tk=sample_tok(lo,m->c.vocab,q->temp,q->top_p);
+        g_lp_tail[0]=0;
+        if(q->logprobs>0) coli_logprob_tail(g_lp_tail,sizeof g_lp_tail,lo,m->c.vocab,tk,q->logprobs);
         free(lo); lo=NULL;
         int eos=0; for(int i=0;i<m->c.n_eos;i++) if(tk==m->c.eos[i]) eos=1;
         int show=!eos;
@@ -3053,10 +4527,10 @@ static int serve_one(Model *m, Tok *T, ServeReq *q){
         if(show){
             int nb=tok_decode(T,&tk,1,buf,sizeof(buf)-1);
             if(xtool) serve_tool(q->id,buf,nb);
-            else serve_data(q->id,buf,nb);
+            else serve_data_maybe_lp(q->id,buf,nb);
         }
         if(!eos) gen++;
-        while(serve_stdin_readable()){
+        while(coli_stdin_readable()){
             ServeReq queued={0};
             int r=serve_read_req(stdin,stdout,&queued,q->id);
             if(r==-2){ poll.fatal=1; cancelled=1; break; }
@@ -3071,10 +4545,17 @@ static int serve_one(Model *m, Tok *T, ServeReq *q){
         if(s+1<q->max_tok){ lo=step_chunk(m,&tk,np+s,1); forwards++; }
     }
     if(poll.fatal){ free(lo); free(ids); return -1; }
-    free(lo); free(ids);
     /* End of the reply: the next turn's transcript extends THIS state, and an
      * edited retry of this turn restores the prompt-boundary photo above. */
-    k3_ckpt_save(m);
+    k3_ckpt_save(m, NULL);
+    /* the conversation as the turn left it, for its next turn after another took the slot (one of
+     * COLI_PARK_MIN tokens at least) */
+    if(q->logprobs==0&&!q->pin){
+        const char *mn=getenv("COLI_PARK_MIN");
+        const int least=mn&&atoi(mn)>0?atoi(mn):1024;
+        if(m->kvp.len>=least) k3_ps_save(m,m->kvp.fed,m->kvp.len);
+    }
+    free(lo); free(ids);
     double dt=now_s()-t0, decode=now_s()-tg;
     uint64_t hits=m->hits-hit0, misses=m->miss-miss0, total=hits+misses;
     ColiServeDone done={gen,decode>0?gen/decode:0.0,
@@ -3088,18 +4569,190 @@ static int serve_one(Model *m, Tok *T, ServeReq *q){
     fflush(stdout);
     serve_hits(m);
 #ifdef COLI_VULKAN
-    if(g_k3_vk){
-        if(g_vk_up_auto)
-            fprintf(stderr,"[K3-VK] routed tier: %ld resident, %ld GPU hits | "
-                           "fill auto cap=%d (step %.2fms, upload %.2fms, frac %.2f)\n",
-                    g_vk_res,g_vk_hit,g_vk_cap_now,
-                    g_vk_step_ema*1e3,g_vk_upload_ema*1e3,g_vk_fill_frac);
-        else
-            fprintf(stderr,"[K3-VK] routed tier: %ld resident, %ld GPU hits so far\n",
-                    g_vk_res,g_vk_hit);
-    }
+    k3_vk_report(m,"turn");
+#endif
+#ifdef COLI_CUDA
+    k3_cu_report(m,"turn");
 #endif
     return 0;
+}
+
+/* ---- several conversations at once (KV_SLOTS>1) -------------------------------
+ * The gateway's cache slots, each a conversation with a state of its own (K3Seq). A
+ * SUBMIT on a free slot starts its request at once through k3_serve_start, on that
+ * slot's state: its prefix reuse and photos work as a lone serve's (its prefill is
+ * not interrupted: the commands wait for it). Then every step picks the next token of
+ * each active request and runs one forward over a row of each (k3_step_rows): the
+ * matrices and the experts are read once for all of them. A request's frames, its
+ * chat markers and tool sideband included, are a lone request's; they interleave by
+ * id. As alone, STOP and CANCEL end a request with DONE. */
+static K3Seq *g_k3_mux_seq;   /* [slots]: the conversations the Model does not hold */
+static int g_k3_mux_cur;      /* the slot the Model holds, -1 when every one is parked */
+
+typedef struct {
+    ServeReq q;
+    int active, cancel, limited, gen, s, forwards;
+    int *ids, np;
+    float *lo;                  /* the logits the next pick reads */
+    K3ReqClock clk;
+    K3ReqChat ci;
+    int xsup, xopen, xtl, xtool;
+    char xtag[320];
+    double tg;                  /* when its decoding began */
+} K3MuxReq;
+
+static void k3_mux_bind(Model *m, int slot){
+    if(g_k3_mux_cur==slot) return;
+    if(g_k3_mux_cur>=0) k3_seq_swap(m,&g_k3_mux_seq[g_k3_mux_cur]);
+    if(slot>=0) k3_seq_swap(m,&g_k3_mux_seq[slot]);
+    g_k3_mux_cur=slot;
+}
+
+/* A request's end, as serve_one ends one. */
+static void k3_mux_finish(Model *m, K3MuxReq *r, int slot){
+    free(r->lo); r->lo=NULL; free(r->ids); r->ids=NULL; r->active=0;
+    if(r->cancel) r->limited=0;
+    /* the end of the reply: the next turn extends THIS state (a photo when they are on) */
+    k3_mux_bind(m,slot); k3_ckpt_save(m,NULL);
+    if(r->q.logprobs==0&&!r->q.pin){   /* the slot's conversation as the turn left it (k3_ps_save) */
+        const char *mn=getenv("COLI_PARK_MIN");
+        const int least=mn&&atoi(mn)>0?atoi(mn):1024;
+        if(m->kvp.len>=least) k3_ps_save(m,m->kvp.fed,m->kvp.len);
+    }
+    double dt=now_s()-r->clk.t0, decode=now_s()-r->tg;
+    uint64_t hits=m->hits-r->clk.hit0, misses=m->miss-r->clk.miss0, total=hits+misses;
+    ColiServeDone done={r->gen,decode>0?r->gen/decode:0.0,total?100.0*hits/total:0.0,rss_gb(),r->np,r->limited};
+    char done_line[256];
+    int done_bytes=coli_serve_format_done(done_line,sizeof(done_line),r->q.id,&done);
+    if(done_bytes>0) fwrite(done_line,1,(size_t)done_bytes,stdout);
+    double moe=m->t_moe-r->clk.e0, disk=m->t_eload-r->clk.d0;
+    printf("PROF %.3f %d %d %.3f %.3f %.3f %.3f %.3f %d\n",
+           dt,r->np,r->gen,disk,0.0,moe>disk?moe-disk:moe,m->t_attn-r->clk.a0,m->t_head-r->clk.h0,r->forwards);
+    fflush(stdout);
+    serve_hits(m);
+}
+
+/* The next token of an active request, as serve_one's loop picks and sends it (the
+ * chat markers to their channels): 1 with the token when the request goes on, 0 when
+ * it ended. */
+static int k3_mux_pick(Model *m, Tok *T, K3MuxReq *r, int slot, int *tk_out){
+    if(r->cancel||r->s>=r->q.max_tok){ k3_mux_finish(m,r,slot); return 0; }
+    int tk=sample_tok(r->lo,m->c.vocab,r->q.temp,r->q.top_p);
+    g_lp_tail[0]=0;
+    if(r->q.logprobs>0) coli_logprob_tail(g_lp_tail,sizeof g_lp_tail,r->lo,m->c.vocab,tk,r->q.logprobs);
+    free(r->lo); r->lo=NULL;
+    int eos=0; for(int i=0;i<m->c.n_eos;i++) if(tk==m->c.eos[i]) eos=1;
+    int show=!eos, *sp=r->ci.sp;
+    char buf[512];
+    if(r->ci.chat&&sp[0]>=0){
+        if(tk==sp[0]||tk==sp[1]){
+            r->xsup=1; r->xopen=(tk==sp[0]); r->xtl=0; show=0;
+        } else if(tk==sp[2]){
+            if(r->xsup){
+                r->xsup=0; r->xtag[r->xtl]=0;
+                if(r->xopen&&!strcmp(r->xtag,"response")&&r->ci.thinking)
+                    serve_data(r->q.id,"</think>",8);
+                else if(k3_tool_tag(r->xtag)){
+                    char lb[352];
+                    int n=snprintf(lb,sizeof lb,"%s%s<|sep|>",r->xopen?"<|open|>":"<|close|>",r->xtag);
+                    if(n>0&&n<(int)sizeof lb) serve_tool(r->q.id,lb,n);
+                    if(!strcmp(r->xtag,"tools")) r->xtool=r->xopen;
+                }
+            }
+            show=0;
+        } else if(r->xsup){
+            int nb=tok_decode(T,&tk,1,buf,sizeof(buf)-1);
+            if(r->xtl+nb<(int)sizeof(r->xtag)){ memcpy(r->xtag+r->xtl,buf,(size_t)nb); r->xtl+=nb; }
+            show=0;
+        } else if(tk==sp[3]) show=0;
+    }
+    if(show){
+        int nb=tok_decode(T,&tk,1,buf,sizeof(buf)-1);
+        if(r->xtool) serve_tool(r->q.id,buf,nb);
+        else serve_data_maybe_lp(r->q.id,buf,nb);
+    }
+    if(!eos) r->gen++;
+    r->s++;
+    if(eos){ r->limited=0; k3_mux_finish(m,r,slot); return 0; }
+    if(r->s>=r->q.max_tok){ k3_mux_finish(m,r,slot); return 0; }
+    *tk_out=tk; return 1;
+}
+
+static void serve_mux(Model *m, Tok *T){
+    int n=g_k3_mux_slots, V=m->c.vocab, input_eof=0;
+    K3MuxReq *rq=calloc((size_t)n,sizeof *rq);
+    K3Row *rows=malloc((size_t)n*sizeof *rows);
+    int *tok=malloc((size_t)n*sizeof(int)), *who=malloc((size_t)n*sizeof(int));
+    if(!rq||!rows||!tok||!who){ fprintf(stderr,"[serve] out of memory\n"); exit(1); }
+    unsigned long long steps=0, nrows=0;
+    fprintf(stderr,"[kimi_k3] serving %d conversations at once (KV_SLOTS)\n",n);
+    for(;;){
+        int active=0; for(int i=0;i<n;i++) active+=rq[i].active;
+        /* idle: wait for a command; decoding: take one only when one is there */
+        if(!input_eof&&(!active||coli_stdin_readable())){
+            ColiServeCommand command;
+            ColiServeReadResult result=coli_serve_read_command(stdin,&kimi_wire,&command);
+            if(result==COLI_SERVE_READ_EOF||result==COLI_SERVE_READ_BAD_FRAME) input_eof=1;
+            else if(result==COLI_SERVE_READ_NOMEM){ coli_serve_write_error(stdout,command.id,"out of memory"); input_eof=1; }
+            else if(result==COLI_SERVE_READ_BAD_REQUEST){
+                if(command.kind==COLI_SERVE_COMMAND_SUBMIT) coli_serve_write_error(stdout,command.id,"bad submit header");
+                coli_serve_command_dispose(&command);
+            } else if(result==COLI_SERVE_READ_OK){
+                if(command.kind==COLI_SERVE_COMMAND_STOP||command.kind==COLI_SERVE_COMMAND_CANCEL){
+                    for(int i=0;i<n;i++) if(rq[i].active&&!strcmp(rq[i].q.id,command.id)) rq[i].cancel=1;
+                } else if(command.kind==COLI_SERVE_COMMAND_SUBMIT){
+                    if(command.slot<0||command.slot>=n) coli_serve_write_error(stdout,command.id,"invalid cache slot");
+                    else if(rq[command.slot].active) coli_serve_write_error(stdout,command.id,"SLOT_BUSY");
+                    else {
+                        K3MuxReq *t=&rq[command.slot];
+                        memset(t,0,sizeof *t);
+                        snprintf(t->q.id,sizeof(t->q.id),"%s",command.id);
+                        t->q.max_tok=command.max_tokens; t->q.temp=command.temperature; t->q.top_p=command.top_p;
+                        t->q.logprobs=command.logprobs; t->q.pin=command.pin;
+                        t->q.payload=(char*)coli_serve_command_take_payload(&command);
+                        t->q.plen=(int)command.payload_bytes;
+                        k3_mux_bind(m,command.slot);
+                        int ok=k3_serve_start(m,T,&t->q,&t->ids,&t->np,&t->lo,&t->clk,&t->ci,NULL);
+                        free(t->q.payload); t->q.payload=NULL;
+                        if(ok>0){ t->active=1; t->limited=1; t->forwards=1; t->tg=now_s(); }
+                    }
+                }
+                coli_serve_command_dispose(&command);
+            }
+        }
+        active=0; for(int i=0;i<n;i++) active+=rq[i].active;
+        if(!active){ if(input_eof) break; continue; }
+        int S=0, ended=0;
+        for(int i=0;i<n;i++) if(rq[i].active){
+            int tk;
+            if(!k3_mux_pick(m,T,&rq[i],i,&tk)){ ended=1; continue; }
+            rows[S]=(K3Row){&g_k3_mux_seq[i],rq[i].np+rq[i].s-1}; tok[S]=tk; who[S]=i; S++;
+        }
+        if(S){
+            k3_mux_bind(m,-1);   /* every conversation parked: the rows read theirs */
+            float *lo=k3_step_rows(m,rows,tok,S);
+            steps++; nrows+=(unsigned long long)S;
+            for(int s=0;s<S;s++){
+                K3MuxReq *t=&rq[who[s]];
+                t->lo=falloc(V); memcpy(t->lo,lo+(int64_t)s*V,(size_t)V*sizeof(float));
+                t->forwards++;
+            }
+            free(lo);
+        }
+        if(ended){
+#ifdef COLI_VULKAN
+            k3_vk_report(m,"turn");
+#endif
+#ifdef COLI_CUDA
+            k3_cu_report(m,"turn");
+#endif
+            serve_emap(m);
+        }
+    }
+    fprintf(stderr,"[kimi_k3] KV_SLOTS=%d: %llu decode steps, %llu rows (%.2f a step)\n",n,steps,nrows,
+            steps?(double)nrows/(double)steps:0.0);
+    k3_mux_bind(m,0);
+    free(rq); free(rows); free(tok); free(who);
 }
 
 static void serve_loop(Model *m, Tok *T){
@@ -3110,18 +4763,35 @@ static void serve_loop(Model *m, Tok *T){
     coli_serve_stdio_init();
     coli_serve_write_ready(stdout,rss_gb());
     serve_emap(m);                        /* after READY and STAT: the boot reader discards what precedes them */
+    if(g_k3_mux_slots>1){ serve_mux(m,T); coli_ps_report(&g_k3_ps); return; }
     for(;;){
         ServeReq q={0}; int r;
+#ifdef COLI_VULKAN
+vkc_restart_if_lost("kimi_k3");   /* a device lost for real: a fresh engine (the gateway) */
+#endif
         do r=serve_read_req(stdin,stdout,&q,NULL); while(r==0);
-        if(r<0) return;
-        if(r==2){ int fatal=serve_one(m,T,&q); free(q.payload); if(fatal<0) return; serve_emap(m); }
+        if(r<0){ coli_ps_report(&g_k3_ps); return; }
+        if(r==2){ int fatal=serve_one(m,T,&q); free(q.payload); if(fatal<0){ coli_ps_report(&g_k3_ps); return; } serve_emap(m); }
     }
 }
 
 #ifndef KIMI_K3_NO_MAIN
 int main(int argc, char **argv){
     coli_omp_tune_threads("kimi_k3");   /* squadra sui core fisici, niente spin-wait: vedi omp_tune.h */
+    /* Registry check: an unknown or wrong-engine variable is silently ignored
+     * otherwise, and the run then reports a plausible number for the WRONG
+     * configuration. See coli_env.h. */
+    coli_env_check(CE_KIMI, "kimi_k3");
+    coli_env_dump(CE_KIMI, "kimi_k3");
     int serving=getenv("SERVE")&&getenv("SERVE")[0]=='1';
+    if(serving){   /* KV_SLOTS: the conversations a serve decodes at once */
+        const char *ks=getenv("KV_SLOTS");
+        if(ks&&*ks){
+            char *end=NULL; long v=strtol(ks,&end,10);
+            if(end==ks||*end||v<1||v>16){ fprintf(stderr,"KV_SLOTS must be between 1 and 16\n"); return 2; }
+            g_k3_mux_slots=(int)v;
+        }
+    }
     /* Usage was printed only when there were NO arguments, so `--help` fell
      * through as the model directory and the engine went looking for
      * "--help/config.json". Nobody should have to read the source to find the
@@ -3129,7 +4799,7 @@ int main(int argc, char **argv){
      * below, so an error says what to do instead of only what went wrong. */
     if(!serving && (argc<2 || !strcmp(argv[1],"--help") || !strcmp(argv[1],"-h")
                           || !strcmp(argv[1],"help"))){
-        if(argc<2){ coli_print_launcher_help("Kimi K3"); return 1; }
+        if(argc<2){ coli_print_launcher_help("Kimi K3", "./kimi_k3 <model directory> ...; --help lists the options"); return 1; }
         k3_usage(argv[0]);
         return argc<2 ? 1 : 0;          /* asking for help is not a failure */
     }
@@ -3185,6 +4855,12 @@ int main(int argc, char **argv){
        * following the workload. */
       if(getenv("COLI_USAGE_DECAY")) rt_decay();
       pin_seed(&m,h); }
+#ifdef COLI_VULKAN
+    k3_vk_tier_start(&m);      /* COLI_VULKAN=1: hot routed experts on the device, from the history above */
+#endif
+#ifdef COLI_CUDA
+    k3_cu_tier_start(&m);      /* COLI_CUDA=1 with no Vulkan tier: the same tier on the CUDA device */
+#endif
     if(getenv("K3_TRACE")){
         m.trace=fopen(getenv("K3_TRACE"),"wb");
         if(!m.trace){ perror(getenv("K3_TRACE")); return 1; }
@@ -3207,7 +4883,19 @@ int main(int argc, char **argv){
           fprintf(stderr,"[K3] tokenizer.json loaded (family=%s)\n",T.kimi?"kimi":(T.o200k?"o200k":"cl100k")); } }
     if(serving){
         if(!has_tok){ fprintf(stderr,"serve mode needs tokenizer.json\n"); return 1; }
+        coli_rt_term_arm();   /* SIGTERM must reach the save below (#1629) */
+        if(g_k3_mux_slots>1){   /* slot 0 is the Model's own state */
+            g_k3_mux_seq=calloc((size_t)g_k3_mux_slots,sizeof *g_k3_mux_seq);
+            if(!g_k3_mux_seq){ fprintf(stderr,"[serve] out of memory for %d conversations\n",g_k3_mux_slots); return 1; }
+            for(int i=1;i<g_k3_mux_slots;i++) k3_seq_alloc(&m,&g_k3_mux_seq[i]);
+            g_k3_mux_cur=0;
+        }
          serve_loop(&m,&T);
+        /* Questo ramo non salvava affatto la storia: gli altri motori lo
+         * fanno subito dopo il loop, qui mancava del tutto, quindi la
+         * modalita serve non ha mai contribuito alla cache appresa --
+         * nemmeno uscendo in modo pulito. */
+        if(g_k3_usage[0]) rt_save(g_k3_usage,0);
         if(g_k3_val_fp){ fflush(g_k3_val_fp); fclose(g_k3_val_fp); g_k3_val_fp=NULL; }
         if(g_k3_val_lfp){ fflush(g_k3_val_lfp); fclose(g_k3_val_lfp); g_k3_val_lfp=NULL; }
 #ifdef COLI_METAL
@@ -3247,6 +4935,12 @@ int main(int argc, char **argv){
     int chunk=getenv("K3_CHUNK")?atoi(getenv("K3_CHUNK")):32;
     if(chunk<1) chunk=1;
     if(chunk>512) chunk=512;
+#ifdef COLI_VULKAN
+    { int r=k3c_prefill_rows(&m); if(r>0 && !g_lfp) chunk=r; }   /* the chain's chunk from the budget: big MoE steps */
+#endif
+#ifdef COLI_CUDA
+    { int r=k3u_prefill_rows(&m); if(r>0 && !g_lfp) chunk=r; }   /* the CUDA chain's */
+#endif
     if(m.trace && chunk>1){
         chunk=1;                       /* trace rows are token-major by contract */
         fprintf(stderr,"[K3] K3_TRACE set: prefill chunk forced to 1\n");
@@ -3319,10 +5013,12 @@ int main(int argc, char **argv){
             (unsigned long long)m.hits,(unsigned long long)(m.hits+m.miss),m.ebytes/1e9);
     fprintf(stderr,"[K3] time: attn %.1fs moe %.1fs (eload %.1fs) head %.1fs | RSS %.1f GB\n",
             m.t_attn,m.t_moe,m.t_eload,m.t_head,rss_gb());
+    mirror_report(&m.mir,"[K3 MIRROR]");
 #ifdef COLI_VULKAN
-    if(g_k3_vk&&g_vk_up_auto)
-        fprintf(stderr,"[K3-VK] fill auto: cap=%d (step %.2fms, upload %.2fms, frac %.2f) | %ld resident\n",
-                g_vk_cap_now,g_vk_step_ema*1e3,g_vk_upload_ema*1e3,g_vk_fill_frac,g_vk_res);
+    k3_vk_report(&m,"run");
+#endif
+#ifdef COLI_CUDA
+    k3_cu_report(&m,"run");
 #endif
     /* One line, every engine, one format: `coli tune` sweeps scheduling knobs and
      * needs tokens-and-elapsed to compare candidates. Before this only colibri
@@ -3404,13 +5100,13 @@ static void kimi_segment_model_destroy(KimiSegmentEngine *engine) {
         if (model->ecache) {
             LCache *cache = &model->ecache[layer];
             for (int slot = 0; slot < cache->cap; slot++)
-                free(cache->s[slot].base);
+                compat_aligned_free(cache->s[slot].base);   /* expert_read's posix_memalign */
             free(cache->slot_by_expert); free(cache->s);
         }
     }
     for (size_t slot = 0; slot < sizeof(model->ws) / sizeof(model->ws[0]);
          slot++)
-        free(model->ws[slot].base);
+        compat_aligned_free(model->ws[slot].base);
     free(model->final_norm); free(model->out_sw);
     w_release_host(&model->lm_head);
     free(model->kstate); free(model->cwq); free(model->cwk); free(model->cwv);

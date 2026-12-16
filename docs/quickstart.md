@@ -9,6 +9,117 @@ stuck, `./coli doctor` (below) tells you exactly what's missing.
 > experts from disk instead of needing them all in RAM. The engine is a single
 > C program; Python is only used once, to prepare the model files.
 
+Use an AI coding assistant? Ask it to set up colibri following [docs/AI_SETUP.md](AI_SETUP.md).
+
+---
+
+## The one-step way
+
+**Windows:** download the repository (on GitHub: **Code**, then **Download ZIP**,
+and unzip it; or `git clone`), then double-click **`START-HERE.bat`** in the
+top folder.
+
+**Linux and macOS:**
+
+```bash
+git clone https://github.com/JustVugg/colibri.git
+cd colibri
+./start-here.sh
+```
+
+Both run `coli setup`, which does the rest:
+
+1. **Finds your hardware**: RAM, free disk where the model goes, CPU features,
+   and GPUs (any Vulkan GPU with its memory, NVIDIA cards through nvidia-smi).
+2. **Recommends the model that runs best there**, in a short numbered menu
+   with download sizes and each model's estimated decode speed; Enter takes the
+   recommendation. It measures the RAM's bandwidth (two seconds), reads each
+   card's memory and bandwidth (from the CUDA driver, else from its name) and
+   the disk's kind (NVMe, SSD, HDD), and estimates each model on the backend
+   it would get: all on the card, half on the card and half in RAM, in RAM, or
+   streaming experts from the disk ([`c/model_fit.py`](../c/model_fit.py),
+   fitted to measured runs). The default is the most capable model that
+   decodes at 20 tok/s or more, a slower one discounted by how far it falls
+   short; one that streams from the disk counts at half its estimate. A model
+   fits at all when its dense part and a minimum expert cache fit in RAM and
+   the download on the disk.
+3. **Gets the engine**: it builds it for your machine when a compiler is
+   there, with Vulkan or CUDA when your GPU can use it, or downloads the
+   prebuilt one when there is no compiler (CPU, and on x86-64 Linux and
+   Windows Vulkan too). If a package is missing for
+   your GPU it prints the exact command to install it and carries on with the
+   CPU; nothing is installed system-wide without you. Run the setup again once
+   you have installed it, and it rebuilds the engine for the GPU. CUDA is used
+   only when the installed CUDA toolkit can build for your card: CUDA 13, for
+   example, no longer builds for Maxwell, Pascal or Volta cards (a V100), so
+   there the setup says so and uses Vulkan. If a GPU build fails anyway, it
+   moves to the next one (CUDA, then Vulkan, then the CPU) and tells you where
+   the build log is.
+4. **Downloads the model** with progress and resume. Interrupt it whenever you
+   like: running it again continues where it stopped.
+5. **Starts colibri** and opens the chat in your browser, and prints the
+   addresses other apps can use.
+
+What you see on Linux (on Windows the same, in the window `START-HERE.bat` opens):
+
+```
+$ ./start-here.sh
+colibri setup
+
+Your machine
+  CPU     13th Gen Intel(R) Core(TM) i7-1355U, 6 cores (12 threads), AVX2, AVX_VNNI
+  RAM     27.3 GB (24.7 GB free now)
+  Disk    787 GB free in /home/me/colibri-models
+  GPU     Intel(R) Iris(R) Xe Graphics via Vulkan 1.3 (integrated, shares RAM)
+  System  Ubuntu 24.04 LTS
+
+Measured: RAM 27 GB at 44 GB/s, integrated GPU Intel(R) Iris(R) Xe Graphics, disk NVMe
+
+Models that fit this machine
+  (the speed is an estimate of decode here: the bytes a token reads over the bandwidth that serves them, as measured on this machine)
+   1) Qwen3.6-35B-A3B                    23 GB   ~13.8 tok/s, Vulkan    [recommended]
+      general chat with thinking and tools; int4-gs64 container; every weight in RAM, the integrated GPU (Intel(R) Iris(R) Xe Graphics)
+   2) Qwen3-Coder-30B-A3B                19 GB   ~15.4 tok/s, Vulkan
+      coding model with tool calls, no thinking; int4-gs64 container; every weight in RAM, the integrated GPU (Intel(R) Iris(R) Xe Graphics)
+   3) Inkling-2-Mini UD-IQ2_XXS           9 GB   ~11.2 tok/s, CPU
+      Inkling-2-Mini with 2-bit experts, for 8 to 16 GB of RAM; unsloth's GGUF; every weight in RAM (9 of 23 GB), the CPU
+   ...
+  (2 more fit too: `--all` lists them, `--model ID` picks one)
+  (4 more need more RAM or disk: `coli setup --list` shows why)
+Choose a model [Enter = 1]:
+
+Engine: qwen36 with VULKAN (Intel(R) Iris(R) Xe Graphics, integrated GPU)
+  building: make qwen36 ARCH=native VK=1
+Download: Kreuzzelg/qwen36-35b-a3b-colibri-i4-gs64 (23.1 GB); safe to interrupt, rerun to continue
+  [##########..............]  41.0%  9.5 GB/23.1 GB  38.2 MB/s  6 min left
+...
+Starting colibri
+  Browser:             http://127.0.0.1:8000/
+  OpenAI base URL:     http://127.0.0.1:8000/v1
+  Anthropic base URL:  http://127.0.0.1:8000
+  stop: press Ctrl+C here (or close this window)
+```
+
+**Later:** run `START-HERE.bat` or `./start-here.sh` again and colibri starts
+straight away, with no second download or build. To stop it, press Ctrl+C in
+its window, or run `c/coli stop` from another terminal (`c\coli.cmd stop` on
+Windows). `c/coli status` shows what is installed, whether it runs, its
+addresses and the speed of the last answer. To pick another model:
+`./start-here.sh --reconfigure`.
+
+**On WSL** keep the model on the Linux disk (the default, `~/colibri-models`),
+never under `/mnt/c`. If WSL's own network is much slower than Windows' (it can
+be: 63 KB/s against 3.3 MB/s was measured on one machine), the setup offers to
+download through Windows' `curl.exe` into the same folder.
+
+Useful options (`c/coli setup --help` lists them all): `--yes` takes every
+default without asking, `--model ID` picks a model (`--list` shows the ids
+against your machine), `--dir DIR` puts the models elsewhere, `--no-gpu` keeps
+everything on the CPU, `--backend vulkan` (or `cuda`) picks the GPU path
+yourself, `--model-dir DIR` uses a model you already have.
+
+The rest of this page is the same thing done by hand, step by step.
+
 ---
 
 ## 0. What you need first (prerequisites)
@@ -16,7 +127,7 @@ stuck, `./coli doctor` (below) tells you exactly what's missing.
 | | Minimum | Recommended |
 |---|---|---|
 | **RAM** | ~16 GB | 24 GB+ |
-| **Free disk** | ~380 GB for the int4 model | a fast NVMe SSD (streaming speed = your token speed) |
+| **Free disk** | ~430 GB for the GLM-5.2 int4 model (19 GB for the smallest model the one-step setup offers) | a fast NVMe SSD (streaming speed = your token speed) |
 | **OS** | Linux, Windows 10/11, or macOS | any |
 | **Tools** | a C compiler + `make` + `git` + `python3` | — |
 
@@ -43,9 +154,12 @@ CPU-only by default.
 > (`ARCH=native` unlocks the vector instructions your chip actually has), or if
 > you plan to hack on the engine.
 >
-> **On ARM64 Linux (AWS Graviton, Ampere, Raspberry Pi, aarch64 VMs) there is no
-> shortcut**: the published Linux archive is x86_64 only. Build from source —
-> sections 1 and 2 work unchanged, and the engine needs no ARM-specific flags.
+> **On ARM64 Linux (AWS Graviton, Ampere, Raspberry Pi, aarch64 VMs)** take
+> `colibri-<version>-linux-aarch64.tar.gz`. It is built for plain armv8-a, so it
+> starts on a Raspberry Pi 4 as well, and runs on the CPU only. A core with the
+> dot-product instructions (Raspberry Pi 5, Graviton, Ampere) runs the SDOT/SMMLA
+> int8/int4 kernels only in an engine built on it: build from source for that —
+> sections 1 and 2 work unchanged.
 
 ### Linux (Ubuntu / Debian)
 
@@ -78,6 +192,8 @@ Inside you'll find:
 | File | What it is |
 |---|---|
 | `colibri.exe` | **the engine** — the C program that actually runs the model |
+| `qwen36.exe`, `kimi_k3.exe`, … | the engines of the other model families, chosen from the model's `config.json` |
+| `shaders\` | the Vulkan shaders: the engines run on a Vulkan GPU too, with nothing to build |
 | `coli` | the command-line launcher (`chat`, `serve`, `convert`, `doctor`, …) |
 | `openai_server.py`, `resource_plan.py`, `doctor.py`, `autotune.py` | Python support for the API server, placement planner, diagnostics, and measured tuning |
 
@@ -85,6 +201,9 @@ One setup step: **install Python 3** from
 [python.org](https://www.python.org/downloads/) — the `coli` launcher and the
 API gateway are Python scripts (the engine itself is pure C and needs nothing).
 No renaming, no configuration: the launcher finds `colibri.exe` next to itself.
+With an NVIDIA RTX 30, 40 or 50 series card, also unpack
+`colibri-<version>-windows-x86_64-cuda.zip` into the same folder for CUDA
+([windows.md](windows.md#if-you-downloaded-a-release-archive-start-here)).
 
 For better understanding, from powershell prompt, a complete invocation line 
 (relying on py launcher, to be launched from the folder where colibri.exe is) is:
@@ -101,14 +220,20 @@ easy path.
 Install [MSYS2](https://www.msys2.org/), open the **UCRT64** shell, and run:
 
 ```bash
-pacman -S --needed mingw-w64-ucrt-x86_64-gcc make git python
+pacman -S --needed mingw-w64-ucrt-x86_64-gcc mingw-w64-ucrt-x86_64-libgomp make git python
 ```
+
+`libgomp` is its own package since gcc 16; without it the link fails with
+`cannot find -lgomp`. An MSYS2 whose package list predates gcc 16 answers
+`target not found: mingw-w64-ucrt-x86_64-libgomp` and installs nothing: run
+`pacman -Syu` first, or leave that package out (its gcc still brings libgomp).
 
 ### macOS
 
 ```bash
 xcode-select --install          # C compiler (clang)
 brew install libomp git python  # OpenMP for multithreading
+# MacPorts works too: sudo port install libomp   (the Makefile finds either)
 ```
 
 ---
@@ -146,6 +271,12 @@ A pre-converted **GLM-5.2 int4** model is on Hugging Face. Use the
 
 **https://huggingface.co/mastouri/GLM-5.2-colibri-int4-g64-with-int8-mtp**
 
+**GLM-5.3** is the same family and loads with the same engine. Its own
+group-scaled (gs64) container is about **419 GB** and ships **without** the MTP
+head, so speculative decoding stays off:
+
+**https://huggingface.co/Justvugg/GLM-5.3-colibri-int4-g64**
+
 Group scales matter: the older per-row int4 containers
 (`mateogrgic/…-int4-with-int8-mtp`, `jlnsrk/…`) measure ~9pp worse on quality
 benchmarks and are the root cause of the think-mode loops and never-terminating
@@ -155,7 +286,14 @@ also required: plain int4 heads disable speculative decoding, see
 [#8](https://github.com/JustVugg/colibri/issues/8).)
 
 Download it into a folder on a fast disk, e.g. `/nvme/glm52_i4` (Linux/macOS) or
-`D:\glm52_i4` (Windows). It is about **372 GB**, so make sure you have the space.
+`D:\glm52_i4` (Windows). It is about **429 GB**, so make sure you have the space.
+
+The MTP head must be **int8, not int4** (int4 gives 0% draft acceptance,
+[#8](https://github.com/JustVugg/colibri/issues/8)). Check it with
+`ls -l <model>/out-mtp-*`: int8 (correct) is `3527131672 / 5366238584 / 1065950496`
+as three files, or a single `out-mtp-00000.safetensors` of `9959321520` bytes
+(the current upload of the recommended container ships it as one file: same
+int8 tensors, 777 of them at one byte per element).
 
 ### Or convert it yourself from the FP8 source
 
@@ -213,11 +351,58 @@ missing (compiler, model files, permissions) and how to fix it.
 
 ---
 
+## Old processors (no AVX2)
+
+The engines in the release archives, and the ones `coli setup` downloads when
+there is no compiler, are built for x86-64-v3: they use AVX2, FMA and BMI2.
+Intel processors before Haswell (2013) and AMD processors before Excavator
+(2015) do not have them. After 2.0.0 an engine checks this before it starts and
+says so in one line:
+
+```
+colibri: this processor has no avx2 fma bmi2, which this engine build needs; ...
+```
+
+and `coli setup` names it in the hardware report and does not install the
+prebuilt engine. An older engine stopped at its first such instruction instead:
+the banner, then "colibri engine exited unexpectedly" (#1979).
+
+Build the engines for the processor, from a git clone (section 2):
+
+```bash
+cd colibri/c
+make qwen36 ARCH=x86-64-v2          # the engine of your model: qwen36, qwen38, glm53, mimo, ...
+```
+
+On Windows, in the MSYS2 UCRT64 shell (section 1):
+
+```bash
+pacman -S --needed git make mingw-w64-ucrt-x86_64-gcc mingw-w64-ucrt-x86_64-libgomp
+git clone https://github.com/JustVugg/colibri
+cd colibri/c
+make qwen36.exe ARCH=x86-64-v2
+```
+
+then run `coli` from that `c` folder (`python coli web --model ...`). With a
+compiler installed, `coli setup` builds the engine for the processor by itself
+(`ARCH=native`).
+
+What it costs, measured on Qwen3.6-35B-A3B int4 (the same machine, a Ryzen 7
+PRO 8700GE, both builds, 128 tokens greedy): x86-64-v3 prefills 13.7 tok/s and
+generates 8.6 tok/s; x86-64-v2 prefills 6.0 tok/s and generates 3.6 tok/s, about
+2.4 times slower, with the same text and the same perplexity. On an older
+processor both numbers are lower.
+
+`COLI_CPU_CHECK=0` skips the check, in the engines and in `coli setup` (an
+emulator or a hypervisor that reports fewer features than it runs).
+
+---
+
 ## Where to go next
 
 | Topic | Doc |
 |---|---|
 | Windows native build (and CUDA DLL) | [docs/windows.md](windows.md) |
 | Tuning: cache, prefetch, speculation | [docs/tuning.md](tuning.md) |
-| OpenAI-compatible API + web dashboard | [docs/api.md](api.md) |
+| OpenAI-compatible API + the chat in the browser | [docs/api.md](api.md) |
 | Every environment variable | [docs/ENVIRONMENT.md](ENVIRONMENT.md) |

@@ -4,10 +4,23 @@ A start-to-finish, reproducible path from a fresh Windows 11 machine to GLM-5.2 
 
 ---
 
+## The one-step way
+
+Download the repository (**Code**, then **Download ZIP**, or `git clone`), unzip
+it and double-click **`START-HERE.bat`**. It checks for Python (and offers to
+install it with winget), finds your hardware, recommends a model that fits,
+gets the engine (built with MSYS2 when it is installed, with Vulkan when your
+GPU can use it; otherwise the prebuilt one from the release, which runs on the
+CPU or with Vulkan), downloads
+the model with resume and opens the chat. Running it again starts colibri
+directly. The same from a terminal: `py -3 c\coli setup`. See
+[quickstart.md](quickstart.md#the-one-step-way).
+
 ## If you downloaded a release archive, start here
 
 The archive contains **`coli.cmd`**: that is the program to run. Double-click it
-for the quick start, or from cmd/PowerShell:
+for the quick start (it offers `coli.cmd setup`, the one-step path above), or
+from cmd/PowerShell:
 
 ```
 coli.cmd chat   --model D:\models\glm52_i4
@@ -21,6 +34,49 @@ their own they have no model to load, print how to launch and exit, which from
 Explorer looks like a window that flashes and disappears (#1241). The launcher
 needs Python 3 from https://www.python.org/downloads/ with "Add python.exe to
 PATH" ticked; the engines themselves need nothing.
+
+The engines are built with Vulkan, their shaders in `shaders\`: `coli.cmd
+setup` runs them on a GPU with a Vulkan driver (NVIDIA's, AMD's and Intel's
+drivers all install one) and on the CPU everywhere else, with nothing to build.
+
+**NVIDIA, CUDA.** For an RTX 30, 40 or 50 series card (compute capability 8.0
+and newer: A100, H100 and later too) the release also has
+**`colibri-<version>-windows-x86_64-cuda.zip`**. Unpack it into the same folder:
+it replaces `colibri.exe`, `glm53.exe`, `qwen36.exe`, `qwen38.exe`,
+`kimi_k3.exe`, `deepseek_v41.exe`, `mimo.exe`, `inkling.exe`, `olmoe.exe`,
+`laya.exe` and `gliner_decide.exe` with the same engines plus CUDA, and adds `coli_cuda.dll` and NVIDIA's CUDA runtime
+(`cudart64_12.dll`), so no CUDA toolkit is needed, only an NVIDIA driver for
+CUDA 12. `coli.cmd setup` then picks CUDA for the models those eleven engines
+run; an older card keeps Vulkan. `glm53.exe` (GLM-5.3-Flash) and `qwen38.exe`
+(Qwen3.8) are in the package from the release after v2.1.0, and so are
+`deepseek_v41.exe`, `mimo.exe`, `inkling.exe`, `olmoe.exe`, `laya.exe` and
+`gliner_decide.exe`; with v2.1.0, build them as
+below with `make <engine>.exe CUDA_DLL=1`. `inkling.exe` has both backends, as
+on Linux: Inkling-2 runs on Vulkan unless `COLI_VULKAN=0` asks for CUDA (the
+same card; Inkling-2-Mini measured within a few percent on either, [inkling.md](inkling.md#inkling-2-mini)). To build the DLL yourself, for a card the package
+does not cover, see below.
+
+| engine | family | CUDA on Windows |
+|---|---|---|
+| `colibri.exe` | GLM-5.2/5.3 | the CUDA package |
+| `glm53.exe` | GLM-5.3-Flash | the CUDA package, from the release after v2.1.0 |
+| `qwen36.exe` | Qwen3.6-35B-A3B | the CUDA package |
+| `qwen38.exe` | Qwen3.8-Flash-Next | the CUDA package, from the release after v2.1.0 |
+| `kimi_k3.exe` | Kimi K3 | the CUDA package |
+| `deepseek_v41.exe` | DeepSeek V4.1 Flash | the CUDA package, from the release after v2.1.0 |
+| `mimo.exe` | MiMo-V2.6 | the CUDA package, from the release after v2.1.0 |
+| `inkling.exe` | Inkling, Inkling-2 | the CUDA package, from the release after v2.1.0 (Vulkan unless `COLI_VULKAN=0`) |
+| `olmoe.exe` | OLMoE | the CUDA package, from the release after v2.1.0 |
+| `laya.exe`, `gliner_decide.exe` | Laya, GLiNER2.5-Decide | the CUDA package, from the release after v2.1.0 |
+| `deepseek_v4.exe` | DeepSeek V4 Flash | its own DLLs, in the CUDA package |
+| `qwenimage.exe` | Qwen-Image-2.1 | none: Vulkan or the CPU |
+
+**Data-center cards in TCC or MCDM mode.** Windows can run a data-center card
+such as the A100 in TCC or MCDM mode, compute-only driver models with no
+graphics API: the card then has no Vulkan device, `vulkaninfo` fails and setup
+finds none (#2846). `nvidia-smi --query-gpu=driver_model.current --format=csv`
+prints the mode. On such a card only the CUDA column above is a GPU path; setup
+says so before it downloads a model that would run on the CPU, and asks.
 
 The rest of this page is for building from source.
 
@@ -40,7 +96,8 @@ Its executables tools `sh`, `bash`, `make`, `sed` etc go in `c:\msys64\usr\bin`.
 From within `mingw64` we need to install compiler and make. \
 \
 `C:\msys64\mingw64.exe`\
-`pacman -S --needed mingw-w64-x86_64-gcc make`\
+`pacman -S --needed mingw-w64-x86_64-gcc mingw-w64-x86_64-libgomp make`\
+(in the UCRT64 shell, which the rest of this page and `coli setup` use, the packages are `mingw-w64-ucrt-x86_64-gcc mingw-w64-ucrt-x86_64-libgomp`; gcc 16 no longer brings libgomp along, so ask for it by name)\
 \
 To see which AI oriented instructions your processor has, run CPU-Z from `https://www.cpuid.com/softwares/cpu-z.html` \
 or use the following command from msys2: `cat /proc/cpuinfo | grep ^flags | head -n 1`\
@@ -139,6 +196,11 @@ This is not Defender and not Mark-of-the-Web — SAC blocks *all* unsigned, unkn
 # 0 = off, 1 = enforced, 2 = evaluation
 ```
 
+SAC can also block the compiler itself: right after `pacman` installs gcc, its own
+`collect2.exe` is unknown to SAC until the cloud verdict arrives (two hours, in #1900),
+and gcc only says `cannot execute 'collect2.exe': CreateProcess: No such file or
+directory`. The fix is the same (SAC off and a reboot), or waiting for the verdict.
+
 ## 3. Build the CUDA DLL (GPU tier)
 
 nvcc needs MSVC as host compiler, so this one step must run from a shell with the MSVC environment: open **"x64 Native Tools Command Prompt for VS 2022"** from the Start menu (plain PowerShell will fail the `cl` check). Not the generic "Developer Command Prompt": that one is the 32-bit compiler, and nvcc then fails inside `cuda_fp16.hpp` with `asm operand type size(8) does not match ... constraint 'r'` (#1405). `cl` alone prints which one you have: `for x64` is the right banner. Then:
@@ -153,6 +215,13 @@ nvcc needs MSVC as host compiler, so this one step must run from a shell with th
 make cuda-dll CUDA_ARCH=sm_120        # match your GPU: sm_120 Blackwell, sm_89 Ada, ...
 make colibri.exe CUDA_DLL=1 ARCH=native   # relink host with the runtime loader
 ```
+
+> **No CUDA Toolkit installer (for example, no admin rights)?** A conda-layout CUDA tree works as well. Put its `Library\bin` on PATH (that is where `nvcc.exe` and `cudart64_12.dll` are) and pass `CUDA_HOME` with forward slashes:
+> ```cmd
+> set PATH=C:\path\to\env\Library\bin;%PATH%
+> make cuda-dll CUDA_HOME=C:/path/to/env/Library CUDA_ARCH=sm_89
+> ```
+> `coli_cuda.dll` imports `cudart64_12.dll`, which lives in that same `Library\bin`: keep it on PATH at run time, or copy the DLL next to `coli_cuda.dll`. Built this way with nvcc 12.8.93 and the MSVC 14.44 Build Tools on an RTX 4090 Laptop (sm_89). If the Build Tools are installed outside the default folder, `vcvars64.bat` prints `'vswhere.exe' is not recognized`; that message is harmless.
 
 Two pitfalls, both fixed on current `dev` (#314) but worth knowing on older checkouts:
 
@@ -188,6 +257,11 @@ Size `CUDA_EXPERT_GB` so dense (~10 GB) + experts + working set stays under your
 |---|---|---|
 | `'printf' is not recognized` / `The system cannot find the path specified` during `make colibri.exe` | scoop MinGW has no `sh.exe`; make fell back to cmd.exe (#478) | §0 — use MSYS2/w64devkit, or `set PATH=%PATH%;C:\msys64\usr\bin` |
 | `An Application Control policy has blocked this file` | Smart App Control | §2 — turn SAC off + **reboot** |
+| `cannot execute 'collect2.exe': CreateProcess: No such file or directory` | Smart App Control blocked the freshly installed compiler (#1900) | §2: SAC off and a reboot, or wait for SAC's verdict |
+| `storage size of 'r' isn't known` / `implicit declaration of function 'getrusage'`, or `make` stops with "builds for x86_64-pc-msys" (or cygwin) | the gcc that ran is MSYS2's own (the plain `gcc` package, or the "MSYS2 MSYS" shell): it targets the MSYS runtime, not Windows, and does not define `_WIN32` (#1979) | open "MSYS2 UCRT64", `pacman -S --needed mingw-w64-ucrt-x86_64-gcc mingw-w64-ucrt-x86_64-libgomp`, check that `gcc -dumpmachine` says `x86_64-w64-mingw32` |
+| `cannot find -lgomp` / "have you installed the static version of the gomp library?" at the link | MSYS2's gcc 16 no longer pulls libgomp (#1900): `-fopenmp -static` needs `libgomp.a`, which now ships in its own package (#2612). `gcc -print-file-name=libgomp.a` printing just `libgomp.a` confirms it | `pacman -S --needed mingw-w64-ucrt-x86_64-libgomp` (`make`, `setup.sh` and `coli setup` all point at it) |
+| `make qwen38` (or glm53, inkling, kimi_k3, olmoe, deepseek_v41) ends in `undefined reference to ...` | older tree: no bare target for that engine, make compiled the `.c` alone (#1945) | update, or name the binary: `make qwen38.exe ...` |
+| `coli setup` does not find MSYS2 installed by scoop, or uses another gcc on the PATH without Vulkan | older tree (#1900) | update, or set `MSYS2_ROOT` to the MSYS2 folder |
 | `cuda-dll ... Error 1` immediately | old tree: spaced CUDA_HOME / MSVC rejects `-Wextra` | update to current `dev` (#314) |
 | `colibri.exe is up to date` but GPU never engages | old tree: stale CPU-only binary | update to `dev`, or delete the binary and rebuild |
 | `cl.exe (MSVC) not in PATH` | built from plain PowerShell | use the x64 Native Tools prompt |
@@ -675,3 +749,27 @@ Remove-Item -Recurse -Force $tooling
 SDK paths containing spaces are supported — every SDK-derived path the recipe
 passes to the compiler is quoted. If you supply one yourself, quote it:
 `HIP_SDK_ROOT="<path with spaces>"`.
+
+## Expert readahead
+
+Expert readahead uses a bounded Windows thread-pool queue. A `WILLNEED` hint
+returns without reading the expert on the inference thread, even when the file
+was opened synchronously. The worker prefetches a read-only file mapping;
+there is no second, temporary copy of the expert. At most four hints per engine
+translation unit are pending, with each window capped at 64 MiB. Excess hints,
+unavailable APIs and failed mappings are safely skipped; ordinary model reads
+still supply the weights. This applies to the common file-advice path used by
+the CPU and GPU engines and does not change their weight formats or arithmetic.
+
+## Expert reads
+
+A shard is opened once and every thread reads that descriptor. A descriptor
+from the C runtime's `open()` is a synchronous handle, and Windows serves one
+read at a time through it whatever the thread count, so each shard also gets a
+second descriptor opened with `FILE_FLAG_OVERLAPPED`. The reader that finds the
+shard free reads through the first descriptor, as before; a reader that finds
+it taken reads through the second, where any number of reads are in flight
+together. `pread` is still a blocking call; it waits for its own read. If the
+second descriptor cannot be opened the shard keeps the one it has, and its
+reads are serialized rather than refused. This changes when the bytes are
+read, never which bytes.

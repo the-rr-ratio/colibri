@@ -1,5 +1,15 @@
 *.exe
 glm_tiny/
+# QLoRA training (experimental): trainer and test binaries, adapters, generated data
+coli_train
+tests/test_lora
+tests/test_train_linear
+tests/test_train_tiny
+tests/test_train_resume
+adapters/
+train_state.bin
+data/m8_tokenized/
+data/tiny_sft/
 olmoe_hf/
 olmoe_i4/
 .build-config
@@ -8,6 +18,7 @@ build/
 COLI_V4_UNIT_*.o
 expert_store_registry.o
 deepseek_v4
+tools/bench_dsv4_head_batch
 test_expert_store_registry
 tests/test_st_mirror
 tests/test_st_pread
@@ -18,11 +29,19 @@ tools/librans_c.so
 tools/librans_c.dylib
 tools/rans_c.dll
 tests/fuzz_rans
+tests/fuzz_glm53_worker
 tests/bench_omp_grain
 tests/mxfp4_ref.o
 mxfp4_cuda_test
+mxfp4_expert_cuda_test
 absorb_determinism_test
 cuda_fmt_trap_test
+gemv_sk_part_test
+gemv_sk_part_o*.bin
+cuda_dsv4c_test
+cuda_dsv4c_test.exe
+cuda_glm53c_test
+cuda_glm53c_test.exe
 tests/*.dSYM/
 tests/test_dsa_select
 tests/test_i4_grouped
@@ -43,11 +62,28 @@ tests/test_kimi_serve_framing
 tests/test_v4_serve_framing
 tests/test_inkling_serve_framing
 *.o
+# dependency files -MMD writes beside each binary and object (#1741)
+*.d
 *.dll
 cublasLt64*.dll
 cudart64*.dll
 glm53
 qwen36
+qwen36-canonical
+qwen36_dense_file_test*.qc
+qwenimage
+qwenimage.exe
 shaders/attention_absorb.spv
 shaders/qmatmul_gate_up.spv
+shaders/expert_act.spv
+shaders/expert_act_v4.spv
 shaders/rmsnorm.spv
+# Optional XDNA test scaffolding that the *.o / *.dll globs above do not cover.
+tests/xdna_exec_fixtures/
+tests/xdna_fail_fixtures/
+tests/xdna_physical_probe
+tests/xdna_fake_helper*.so
+libcoli_xdna.so
+shaders/chain_dnconv_rows.spv
+shaders/qmatmul_bd.spv
+shaders/qmatmul_gate_up_bd.spv

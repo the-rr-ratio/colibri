@@ -95,9 +95,11 @@ class ToolCallingV41E2E(unittest.TestCase):
             cls.port = probe.getsockname()[1]
         env = dict(os.environ, MOCK_LOG=str(cls.mock_log))
         env.pop("COLI_API_KEY", None)
+        # This protocol mock has no weights to plan; choose its cap explicitly.
         cls.server = subprocess.Popen(
             [sys.executable, str(SERVER), "--model", cls.tmp.name,
-             "--engine", str(mock), "--arch", "deepseek_v41", "--port", str(cls.port)],
+             "--engine", str(mock), "--arch", "deepseek_v41", "--port", str(cls.port),
+             "--cap", "8"],
             env=env, stderr=subprocess.DEVNULL)
         cls.base = f"http://127.0.0.1:{cls.port}/v1"
         for _ in range(100):
@@ -189,6 +191,20 @@ class ToolCallingV41E2E(unittest.TestCase):
         self.assertEqual(out["choices"][0]["message"]["content"],
                          "Hello from the mock V4.1 engine.")
 
+    def test_namespace_tool_with_non_string_function_description_generates(self):
+        """The DSML adapter joined namespace.description to function.description.
+        A number, list, or object in the latter raised TypeError and became HTTP 500."""
+        for description in (5, ["search"], {"summary": "search"}):
+            with self.subTest(description=description):
+                tools = [{"type": "function",
+                          "namespace": {"name": "browser", "description": "Browser tools"},
+                          "function": {"name": "search", "description": description}}]
+                out = self.post({"model": self.model_id(),
+                                 "messages": [{"role": "user", "content": "hello"}],
+                                 "tools": tools, "temperature": 0, "max_tokens": 64})
+                self.assertEqual(out["choices"][0]["message"]["content"],
+                                 "Hello from the mock V4.1 engine.")
+
 
 class Dsv41VendorEncodingCases(unittest.TestCase):
     """The checkpoint's own encoding test cases, rendered by the gateway.
@@ -203,17 +219,18 @@ class Dsv41VendorEncodingCases(unittest.TestCase):
 
     Two of the five reference cases are not modelled by the gateway and are
     not copied here: case 3 and case 4 use the `latest_reminder` role and the
-    internal classification `task` tokens, and case 5 carries multimodal
-    content blocks that the gateway expands into image placeholders upstream
-    of the renderer (expand_dsv41_images), not inside it.
+    internal classification `task` tokens. Case 5 carries multimodal content
+    blocks, which the gateway expands into image placeholders upstream of the
+    renderer (expand_dsv41_images), so its test runs the expander first.
     """
 
     @staticmethod
     def _case(number):
-        payload = json.loads((HERE / f"fixtures/dsv41_encoding_case{number}.json").read_text())
+        payload = json.loads((HERE / f"fixtures/dsv41_encoding_case{number}.json")
+                             .read_text(encoding="utf-8"))
         if isinstance(payload, list):
             payload = {"messages": payload}
-        vendor = (HERE / f"fixtures/dsv41_encoding_case{number}.txt").read_text()
+        vendor = (HERE / f"fixtures/dsv41_encoding_case{number}.txt").read_text(encoding="utf-8")
         return payload, vendor
 
     def _assert_case(self, number, reasoning_effort=None):
@@ -238,6 +255,49 @@ class Dsv41VendorEncodingCases(unittest.TestCase):
 
     def test_case2_plain_multi_turn_chat(self):
         self._assert_case(2)
+
+    def test_case5_image_blocks_through_the_image_expander(self):
+        # three text parts around two images, in thinking mode at the reference's "max"
+        # effort, which is the gateway's "xhigh": both are the budget 100
+        from unittest import mock
+        import openai_server
+
+        payload, vendor = self._case(5)
+        # The stub gives each image the shortest span, 2 placeholders. The reference
+        # writes one placeholder per image, so the comparison folds each span to one.
+        with mock.patch("openai_server._image_bytes_from_url", return_value=b""), \
+                mock.patch("openai_server._preprocess_dsv41_image",
+                           return_value=(None, 1, 1, 0, 0)):
+            messages, images = openai_server.expand_dsv41_images(payload["messages"], None)
+        self.assertEqual(len(images), 2)
+        rendered = openai_server.render_chat_dsv41(
+            messages, enable_thinking=payload["thinking_mode"] == "thinking",
+            reasoning_effort="xhigh")
+        image = openai_server.DSV41_IMAGE_PLACEHOLDER
+        self.assertEqual(rendered.replace(image * 2, image), vendor)
+
+    def test_non_string_tool_call_ids_do_not_break_the_reorder(self):
+        """The parallel-call reorder keys a dict by tool-call id: an id that is an object
+        or an array raised TypeError (unhashable), which do_POST answered with HTTP 500."""
+        import openai_server
+
+        call = {"type": "function", "function": {"name": "f", "arguments": "{}"}}
+        for bad in ({"a": 1}, [None]):
+            for messages in (
+                    [{"role": "user", "content": "hi"},
+                     {"role": "assistant", "content": None,
+                      "tool_calls": [dict(call, id=bad), dict(call, id="c2")]},
+                     {"role": "tool", "tool_call_id": "c2", "content": "two"},
+                     {"role": "tool", "tool_call_id": "c1", "content": "one"}],
+                    [{"role": "user", "content": "hi"},
+                     {"role": "assistant", "content": None,
+                      "tool_calls": [dict(call, id="c1"), dict(call, id="c2")]},
+                     {"role": "tool", "tool_call_id": "c2", "content": "two"},
+                     {"role": "tool", "tool_call_id": bad, "content": "one"}]):
+                with self.subTest(bad=bad, where=messages[1]["tool_calls"][0]["id"]):
+                    rendered = openai_server.render_chat_dsv41(messages)
+                    self.assertIn("two", rendered)
+                    self.assertIn("one", rendered)
 
     def test_tag_names_carry_the_leading_space(self):
         import v41_dsml

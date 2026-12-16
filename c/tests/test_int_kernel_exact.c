@@ -117,11 +117,21 @@ int main(void){
      * float (per-gruppo: int esatto -> fmaf con la scala; poi * sx). Il kernel
      * e' opt-in e non-bit-identico al f32 a gruppi; contro il SUO riferimento
      * deve invece essere esatto al bit su ogni ISA. Copre gs=64 e gs=128
-     * (bpg=2) e una coda I%gs!=0. */
+     * (bpg=2), una coda I%gs!=0, e le S che accendono le forme multi-riga:
+     * S=3 (solo per-riga), S=6/9 (tile 1x4 + resto), S=18 (due s-tile AMX,
+     * 16+2, sui build AMX — il gate S>=AMX_S_MIN e' il default 8). O=136
+     * lascia un resto O%16 cosi' il ramo AMX consegna anche la coda di
+     * output al path vettoriale. */
     {
-        int cases[][2]={{64,2048},{128,2048},{64,2000}};
-        for(int t=0;t<3;t++){
-            int gs=cases[t][0], I=cases[t][1], O=128, S=3;
+#ifdef COLI_HAVE_AMX_I4P
+        /* Emulator runs (Intel SDE) cannot take the OS tile-arming path; the
+         * arming is engine POLICY, the tile math is what this gate proves, so
+         * the test may force the state to reach the AMX kernel under SDE. */
+        if(getenv("COLI_TEST_FORCE_AMX")){ coli_amx_state=1; }
+#endif
+        int cases[][3]={{64,2048,3},{64,2048,9},{128,2048,18},{64,2000,6},{64,128,18}};
+        for(int t=0;t<5;t++){
+            int gs=cases[t][0], I=cases[t][1], O=136, S=cases[t][2];
             int rb=(I+1)/2, ng=(I+gs-1)/gs;
             uint8_t *qp=malloc((size_t)O*rb); for(size_t i=0;i<(size_t)O*rb;i++) qp[i]=(uint8_t)rnd();
             uint8_t *ql=malloc((size_t)O*rb); memcpy(ql,qp,(size_t)O*rb); planarize_i4(ql,O,I);
@@ -153,6 +163,28 @@ int main(void){
                 if(memcmp(&ya[i],&yb[i],4)){ fails++;
                     fprintf(stderr,"FAIL grouped_idot gs=%d I=%d @%zu\n",gs,I,i); if(fails>8) break; } }
             free(qp);free(ql);free(sc);free(xq);free(sx);free(xsg);free(ya);free(yb);
+        }
+    }
+    /* K1b's step without FMA (i4p_fmaf: TwoSum, then round to odd in double) against libm's
+     * fmaf. Random K1b-shaped steps, then ones built on a float halfway: a = 1 + 2^-24 (the
+     * midpoint above 1) less a product far below its ulp, where rounding the double sum to
+     * float a second time picks the wrong side unless the double was rounded to odd. */
+    {
+        for(int i=0;i<1000000;i++){
+            float d=(float)((int32_t)(rnd()%130049)-65024), s=0.0005f+(rnd()%911)*1e-6f;
+            float a=((float)(int32_t)(rnd()%2000001)-1000000.f)*1e-3f;
+            float r=i4p_fmaf(d,s,a), w=fmaf(d,s,a); checks++;
+            if(memcmp(&r,&w,4)){ fails++; if(fails<8) fprintf(stderr,"FAIL i4p_fmaf(%a,%a,%a)=%a, fmaf %a\n",(double)d,(double)s,(double)a,(double)r,(double)w); }
+        }
+        /* x*y = 2^-24 - a^2 2^-70 beside z = 1 + 2^-23: the exact sum sits just below the float
+         * midpoint 1 + 3*2^-24 (fmaf: 1 + 2^-23); rounded to double first it is that midpoint,
+         * and a second rounding to float goes to even, 1 + 2^-22, unless the double was rounded
+         * to odd. Both signs, and the same shape at other exponents. */
+        for(int a=1;a<256;a++) for(int sg=-1;sg<=1;sg+=2) for(int ex=-20;ex<=20;ex+=5){
+            float x=sg*(1.0f+(float)a*ldexpf(1.0f,-23)), y=ldexpf(1.0f-(float)a*ldexpf(1.0f,-23),-24+ex);
+            float z=sg*ldexpf(1.0f+ldexpf(1.0f,-23),ex);
+            float r=i4p_fmaf(x,y,z), w=fmaf(x,y,z); checks++;
+            if(memcmp(&r,&w,4)){ fails++; if(fails<8) fprintf(stderr,"FAIL i4p_fmaf double rounding a=%d ex=%d: %a, fmaf %a\n",a,ex,(double)r,(double)w); }
         }
     }
     printf("int-kernel exactness: %d checks, %d failures (%s / " IDOT_KERNEL ")\n",

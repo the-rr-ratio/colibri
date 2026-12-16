@@ -11,6 +11,7 @@ is the reference client from the issue — not merely that the handler returns 2
   - the Anthropic error envelope, which is not the OpenAI one.
 """
 import json
+import os
 import re
 import threading
 import unittest
@@ -19,7 +20,8 @@ from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
 from openai_server import (APIServer, anthropic_to_openai, anthropic_tools, APIError,
-                           render_chat, render_chat_inkling, render_chat_kimi, render_chat_v4)
+                           render_chat, render_chat_glm53, render_chat_inkling,
+                           render_chat_for_arch, render_chat_kimi, render_chat_v4)
 
 
 class FakeEngine:
@@ -28,11 +30,13 @@ class FakeEngine:
         self.script = script
         self.length_limited = length_limited
         self.prompts = []
+        self.images = []
 
     def generate(self, prompt, maximum, temperature, top_p, on_text, cache_slot=0,
                  cancelled=None, grammar=None, stopped=None, on_accept=None,
-                 on_tool=None):
+                 on_tool=None, image=None):
         self.prompts.append(prompt)
+        self.images.append(image)
         self.emitted = 0
         for chunk in self.script:
             on_text(chunk)
@@ -115,6 +119,99 @@ class TranslationTest(unittest.TestCase):
         self.assertIn("not supported", error.message)
         self.assertRegex(error.message, re.compile(r"role .{0,2}system", re.IGNORECASE))
 
+    # ---- image blocks -------------------------------------------------------------------
+    # An Anthropic client sends a picture as {"type": "image", "source": {"type": "base64",
+    # "media_type": ..., "data": ...}}; the OpenAI endpoint already takes the same picture
+    # as an image_url data: URI, and expand_*_images() turns that into the engine's
+    # placeholders. The translation must produce exactly that part, in place, so the two
+    # endpoints cannot disagree about where a picture sits in the conversation.
+    PNG = {"type": "image", "source": {"type": "base64", "media_type": "image/png",
+                                       "data": "iVBORw0KGgo="}}
+    PNG_PART = {"type": "image_url",
+                "image_url": {"url": "data:image/png;base64,iVBORw0KGgo="}}
+
+    def test_image_block_becomes_an_image_url_part_in_place(self):
+        messages = anthropic_to_openai({"messages": [
+            {"role": "user", "content": [{"type": "text", "text": "What is this?"},
+                                         self.PNG,
+                                         {"type": "text", "text": "Be brief."}]}]})
+        self.assertEqual(messages, [{"role": "user", "content": [
+            {"type": "text", "text": "What is this?"}, self.PNG_PART,
+            {"type": "text", "text": "Be brief."}]}])
+
+    def test_text_only_content_still_collapses_to_a_string(self):
+        # Every existing renderer and test relies on this shape; a picture-free
+        # message must not start arriving as a parts list.
+        messages = anthropic_to_openai({"messages": [
+            {"role": "user", "content": [{"type": "text", "text": "a"},
+                                         {"type": "text", "text": "b"}]}]})
+        self.assertEqual(messages, [{"role": "user", "content": "ab"}])
+
+    def test_tool_result_image_rides_the_following_user_turn(self):
+        # Claude Code's Read tool on a .png returns the picture INSIDE the tool_result.
+        # The tool role carries text only, so the picture is carried onto the user
+        # turn that follows the results -- the model still sees it right after the
+        # tool answered, which is where the client put it.
+        messages = anthropic_to_openai({"messages": [
+            {"role": "user", "content": "look at it"},
+            {"role": "assistant", "content": [
+                {"type": "tool_use", "id": "t1", "name": "Read", "input": {"p": "x.png"}}]},
+            {"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": "t1",
+                 "content": [{"type": "text", "text": "(image)"}, self.PNG]},
+                {"type": "text", "text": "and?"}]},
+        ]})
+        self.assertEqual([m["role"] for m in messages], ["user", "assistant", "tool", "user"])
+        self.assertEqual(messages[2]["content"], "(image)")
+        self.assertEqual(messages[3]["content"],
+                         [self.PNG_PART, {"type": "text", "text": "and?"}])
+
+    def test_tool_result_image_alone_still_makes_a_user_turn(self):
+        # ...even when the tool_result is the whole message (no user text): dropping
+        # the picture here is exactly the silent loss this exists to prevent.
+        messages = anthropic_to_openai({"messages": [
+            {"role": "user", "content": "go"},
+            {"role": "assistant", "content": [
+                {"type": "tool_use", "id": "t1", "name": "Read", "input": {}}]},
+            {"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": "t1", "content": [self.PNG]}]},
+        ]})
+        self.assertEqual([m["role"] for m in messages], ["user", "assistant", "tool", "user"])
+        self.assertEqual(messages[2]["content"], "")
+        self.assertEqual(messages[3]["content"], [self.PNG_PART])
+
+    def test_image_in_an_assistant_message_is_refused(self):
+        for content in ([self.PNG],
+                        [{"type": "tool_result", "tool_use_id": "t1", "content": [self.PNG]}]):
+            with self.assertRaises(APIError) as caught:
+                anthropic_to_openai({"messages": [
+                    {"role": "user", "content": "hi"},
+                    {"role": "assistant", "content": content}]})
+            self.assertEqual(caught.exception.status, 400)
+            self.assertIn("user messages", caught.exception.message)
+            self.assertEqual(caught.exception.param, "messages.1.content.0")
+
+    def test_image_source_is_validated(self):
+        for source in ({"type": "base64", "media_type": "image/png"},          # no data
+                       {"type": "base64", "data": "abc"},                       # no media_type
+                       {"type": "file", "file_id": "f1"},                       # not supported
+                       "not-an-object"):
+            with self.assertRaises(APIError) as caught:
+                anthropic_to_openai({"messages": [{"role": "user", "content": [
+                    {"type": "image", "source": source}]}]})
+            self.assertEqual(caught.exception.status, 400)
+            self.assertTrue(caught.exception.param.startswith("messages.0.content.0.source"),
+                            caught.exception.param)
+
+    def test_url_source_is_handed_to_the_same_refusal_as_the_openai_path(self):
+        # The OpenAI endpoint refuses to fetch a remote URL by policy; the same URL
+        # arriving as an Anthropic `url` source must reach that same refusal, not a
+        # different one and not a fetch.
+        messages = anthropic_to_openai({"messages": [{"role": "user", "content": [
+            {"type": "image", "source": {"type": "url", "url": "https://x/y.png"}}]}]})
+        self.assertEqual(messages[0]["content"],
+                         [{"type": "image_url", "image_url": {"url": "https://x/y.png"}}])
+
 
 class MessagesHTTPTest(unittest.TestCase):
     def setUp(self):
@@ -143,6 +240,23 @@ class MessagesHTTPTest(unittest.TestCase):
         body.update(extra)
         return body
 
+    def test_misplaced_tool_blocks_are_rejected_before_generation(self):
+        cases = (
+            ('user', {'type': 'tool_use', 'id': 't1', 'name': 'f', 'input': {}}),
+            ('assistant', {'type': 'tool_result', 'tool_use_id': 't1', 'content': 'done'}),
+        )
+        for role, block in cases:
+            with self.subTest(role=role, block=block['type']):
+                body = self.base_body(messages=[{'role': role, 'content': [block]}])
+                with self.assertRaises(HTTPError) as caught:
+                    self.post(body)
+                with caught.exception as response:
+                    self.assertEqual(response.code, 400)
+                    error = json.load(response)['error']
+                self.assertEqual(error['type'], 'invalid_request_error')
+                self.assertIn(block['type'], error['message'])
+        self.assertEqual(self.engine.prompts, [])
+
     def test_message_response_shape(self):
         with self.post(self.base_body()) as response:
             payload = json.load(response)
@@ -154,6 +268,46 @@ class MessagesHTTPTest(unittest.TestCase):
         # Anthropic's usage field names, not OpenAI's prompt_tokens/completion_tokens
         self.assertEqual(payload["usage"], {"input_tokens": 11, "output_tokens": 3})
         self.assertTrue(payload["id"].startswith("msg_"))
+
+    def test_trailing_assistant_turn_follows_shared_continuation_switch(self):
+        """Off preserves the existing cue; on continues the turn on both endpoints."""
+        messages = [{"role": "user", "content": "The capital of France is?"},
+                    {"role": "assistant", "content": "The capital is"}]
+        with patch("openai_server.ARCH", "glm53"):
+            with patch.dict(os.environ, {"COLI_CONTINUE_ASSISTANT": "0"}):
+                with self.post(self.base_body(messages=messages)) as response:
+                    self.assertEqual(response.status, 200)
+                self.assertEqual(self.engine.prompts[-1], render_chat_glm53(messages))
+                self.assertTrue(self.engine.prompts[-1].endswith("<|assistant|><think>"))
+
+            with patch.dict(os.environ, {"COLI_CONTINUE_ASSISTANT": "1"}):
+                with self.post(self.base_body(messages=messages)) as response:
+                    self.assertEqual(response.status, 200)
+                self.assertEqual(self.engine.prompts[-1],
+                                 render_chat_glm53(messages, add_generation_prompt=False))
+                self.assertTrue(self.engine.prompts[-1].endswith("The capital is"))
+
+    def test_qwen36_resent_thinking_is_kept_with_thinking_on(self):
+        """A client that sends its thinking blocks back (Claude Code) must get them rendered
+        back in place, as the OpenAI path does when reasoning_content is resent (#1759):
+        Qwen3.6's reuse is all or nothing, so a history stripped of the reasoning the engine
+        generated re-prefills the whole conversation on every turn."""
+        messages = [
+            {"role": "user", "content": "Find the bug."},
+            {"role": "assistant", "content": [
+                {"type": "thinking", "thinking": "The divisor can be zero.", "signature": ""},
+                {"type": "text", "text": "Empty input divides by zero."}]},
+            {"role": "user", "content": "Fix it."},
+        ]
+        body = self.base_body(messages=messages, thinking={"type": "enabled", "budget_tokens": 64})
+        with patch("openai_server.ARCH", "qwen36"):
+            with self.post(body) as response:
+                self.assertEqual(response.status, 200)
+            prompt = self.engine.prompts[-1]
+            openai_messages = anthropic_to_openai(body)
+            self.assertEqual(prompt, render_chat_for_arch(openai_messages, True, "high",
+                                                          preserve_thinking=True))
+        self.assertIn("The divisor can be zero.", prompt)
 
     def test_each_architecture_receives_its_native_chat_prompt(self):
         messages = [{"role": "user", "content": "Hi"}]
@@ -316,6 +470,44 @@ class MessagesHTTPTest(unittest.TestCase):
         self.assertIn("Reasoning Effort", self.engine.prompts[-1])
         self.assertTrue(self.engine.prompts[-1].endswith("<|assistant|><think>"))
 
+    # Claude Code sends this with every request, whatever the model's name
+    ADAPTIVE = {"thinking": {"type": "adaptive", "display": "omitted"},
+                "output_config": {"effort": "high"}}
+
+    def test_adaptive_thinking_keeps_the_models_default(self):
+        for arch, flavor, env in (("glm", None, {}), ("glm", None, {"COLI_THINK": "1"}),
+                                  ("qwen36", "qwen38", {}), ("mimo", None, {})):
+            with self.subTest(arch=arch, flavor=flavor, env=env), \
+                    patch("openai_server.ARCH", arch), patch("openai_server.CHAT_FLAVOR", flavor), \
+                    patch.dict(os.environ, env):
+                self.post(self.base_body()).close()
+                self.post(self.base_body(**self.ADAPTIVE)).close()
+                self.post(self.base_body(thinking={"type": "disabled"})).close()
+                default, adaptive, disabled = self.engine.prompts[-3:]
+                self.assertEqual(adaptive, default)
+                if arch != "glm" or env:   # these families think unless told not to
+                    self.assertNotEqual(disabled, default)
+
+    def test_adaptive_thinking_returns_the_reasoning_of_a_model_that_thinks(self):
+        self.engine.script = ("reasoning</think>answer",)
+        with patch("openai_server.ARCH", "qwen36"), patch("openai_server.CHAT_FLAVOR", "qwen38"), \
+                self.post(self.base_body(**self.ADAPTIVE)) as response:
+            payload = json.load(response)
+        self.assertEqual(payload["content"], [
+            {"type": "thinking", "thinking": "reasoning", "signature": "colibri-local"},
+            {"type": "text", "text": "answer"},
+        ])
+
+    def test_unknown_thinking_type_is_refused(self):
+        for thinking in ({}, {"type": "on"}, {"type": None}):
+            with self.subTest(thinking=thinking):
+                with self.assertRaises(HTTPError) as caught:
+                    self.post(self.base_body(thinking=thinking))
+                with caught.exception as response:
+                    self.assertEqual(response.code, 400)
+                    self.assertIn("`thinking.type`", json.load(response)["error"]["message"])
+        self.assertEqual(self.engine.prompts, [])
+
     def test_thinking_enabled_returns_separate_blocks(self):
         self.engine.script = ("reasoning</think>answer",)
         with self.post(self.base_body(thinking={"type": "enabled"})) as response:
@@ -324,6 +516,44 @@ class MessagesHTTPTest(unittest.TestCase):
             {"type": "thinking", "thinking": "reasoning", "signature": "colibri-local"},
             {"type": "text", "text": "answer"},
         ])
+
+    def test_glm53_reasoning_without_thinking_is_kept_out_of_the_answer(self):
+        """GLM-5.3 opens <think> even with thinking off (#1278): the reasoning it writes
+        must not be glued to the answer, and a request that did not ask for thinking
+        gets no thinking block, so content[0] is the answer."""
+        self.engine.script = ("Let me think", "</think>", "Paris.")
+        with patch("openai_server.ARCH", "glm53"):
+            with self.post(self.base_body()) as response:
+                payload = json.load(response)
+            self.assertEqual(payload["content"], [{"type": "text", "text": "Paris."}])
+
+    def test_streamed_glm53_reasoning_without_thinking_is_kept_out_of_the_answer(self):
+        self.engine.script = ("Let me think", "</think>", "Paris.")
+        with patch("openai_server.ARCH", "glm53"):
+            with self.post(self.base_body(stream=True)) as response:
+                raw = response.read().decode()
+        payloads = [json.loads(line[len("data: "):]) for line in raw.splitlines()
+                    if line.startswith("data: ")]
+        starts = [p for p in payloads if p["type"] == "content_block_start"]
+        self.assertEqual([(p["index"], p["content_block"]["type"]) for p in starts],
+                         [(0, "text")])
+        deltas = [p for p in payloads if p["type"] == "content_block_delta"]
+        self.assertEqual({(p["index"], p["delta"]["type"]) for p in deltas},
+                         {(0, "text_delta")})
+        self.assertEqual("".join(p["delta"]["text"] for p in deltas), "Paris.")
+        self.assertNotIn("</think>", raw)
+        self.assertNotIn("Let me think", raw)
+
+    def test_glm53_reasoning_with_thinking_gets_its_own_block(self):
+        self.engine.script = ("Let me think", "</think>", "Paris.")
+        with patch("openai_server.ARCH", "glm53"):
+            with self.post(self.base_body(thinking={"type": "enabled",
+                                                    "budget_tokens": 1024})) as response:
+                payload = json.load(response)
+            self.assertEqual(payload["content"], [
+                {"type": "thinking", "thinking": "Let me think", "signature": "colibri-local"},
+                {"type": "text", "text": "Paris."},
+            ])
 
     def test_inkling_thinking_uses_inkling_content_markers(self):
         self.engine.script = ("<|content_thinking|>reason", "ing<|content_text|>answer",)
@@ -387,6 +617,77 @@ class MessagesHTTPTest(unittest.TestCase):
                 self.assertLess(thinking_stop, text_start)
                 self.assertNotIn(marker, raw)
 
+    # Flint, Muse Spark and Mistral-Large-4 open their reasoning themselves
+    SELF_OPENED = (("qwen36", "flint", ("<think>plan", " it</th", "ink>The answer.")),
+                   ("glm", "mistral_large4", ("<thi", "nk>plan it</think>", "The answer.")),
+                   ("qwen36", "muse", (" to=self<|message|>plan it<|eom|>",
+                                       "<|start|>assistant to=user<|message|>The answer.<|eot|>")))
+
+    def test_reasoning_a_model_opens_itself_is_split_off(self):
+        for arch, flavor, script in self.SELF_OPENED:
+            for thinking in ({"type": "enabled"}, None):
+                with self.subTest(flavor=flavor, thinking=bool(thinking)), \
+                        patch("openai_server.ARCH", arch), patch("openai_server.CHAT_FLAVOR", flavor):
+                    self.engine.script = script
+                    extra = {"thinking": thinking} if thinking else {}
+                    with self.post(self.base_body(**extra)) as response:
+                        content = json.load(response)["content"]
+                    self.assertEqual(content, ([{"type": "thinking", "thinking": "plan it",
+                                                 "signature": "colibri-local"}] if thinking else [])
+                                     + [{"type": "text", "text": "The answer."}])
+
+    def test_streamed_reasoning_a_model_opens_itself_is_split_off(self):
+        for arch, flavor, script in self.SELF_OPENED:
+            for thinking in ({"type": "enabled"}, None):
+                with self.subTest(flavor=flavor, thinking=bool(thinking)), \
+                        patch("openai_server.ARCH", arch), patch("openai_server.CHAT_FLAVOR", flavor):
+                    self.engine.script = script
+                    extra = {"thinking": thinking} if thinking else {}
+                    with self.post(self.base_body(stream=True, **extra)) as response:
+                        payloads = [payload for _name, payload in self.events(response.read().decode())]
+                    deltas = [p["delta"] for p in payloads if p["type"] == "content_block_delta"]
+                    self.assertEqual("".join(d.get("thinking", "") for d in deltas),
+                                     "plan it" if thinking else "")
+                    self.assertEqual("".join(d.get("text", "") for d in deltas), "The answer.")
+                    self.assert_blocks_in_order(payloads, ["thinking", "text"] if thinking else ["text"])
+
+    def test_streamed_thinking_block_closes_when_there_is_no_reasoning(self):
+        # an answer with no reasoning, and one that continues an assistant turn
+        prefill = [{"role": "user", "content": "Hi"}, {"role": "assistant", "content": "The answer is"}]
+        for arch, flavor, script, messages in (
+                ("qwen36", "flint", ("\n", "The answer."), None),
+                ("glm", "mistral_large4", ("The answer.",), None),
+                ("qwen36", "qwen38", (" 42.",), prefill)):
+            with self.subTest(flavor=flavor, prefill=bool(messages)), \
+                    patch("openai_server.ARCH", arch), patch("openai_server.CHAT_FLAVOR", flavor):
+                self.engine.script = script
+                body = self.base_body(stream=True, thinking={"type": "enabled"})
+                if messages:
+                    body["messages"] = messages
+                with self.post(body) as response:
+                    payloads = [payload for _name, payload in self.events(response.read().decode())]
+                deltas = [p["delta"] for p in payloads if p["type"] == "content_block_delta"]
+                self.assertEqual("".join(d.get("text", "") for d in deltas), "".join(script))
+                self.assert_blocks_in_order(payloads, ["thinking", "text"])
+
+    def assert_blocks_in_order(self, payloads, kinds):
+        """Every block starts, gets its deltas and stops before the next one starts."""
+        trace = [(p["type"], p["index"]) for p in payloads if p["type"].startswith("content_block_")]
+        expected = []
+        for index, _kind in enumerate(kinds):
+            expected += [("content_block_start", index), ("content_block_stop", index)]
+        self.assertEqual([step for step in trace if step[0] != "content_block_delta"], expected)
+        open_block = None
+        for kind, index in trace:
+            if kind == "content_block_start":
+                open_block = index
+            elif kind == "content_block_delta":
+                self.assertEqual(index, open_block)
+            else:
+                open_block = None
+        self.assertEqual([p["content_block"]["type"] for p in payloads
+                          if p["type"] == "content_block_start"], kinds)
+
     def test_thinking_budget_exhaustion_returns_thinking_only(self):
         self.engine.script = ("unfinished reasoning",)
         self.engine.length_limited = True
@@ -417,12 +718,165 @@ class MessagesHTTPTest(unittest.TestCase):
         self.assertEqual(payloads[-2]["delta"]["stop_reason"], "tool_use")
 
     def test_unsupported_fields_refuse_loudly(self):
-        for field, value in (("stop_sequences", ["STOP"]), ("top_k", 40)):
+        with self.assertRaises(HTTPError) as caught:
+            self.post(self.base_body(top_k=40))
+        self.addCleanup(caught.exception.close)
+        self.assertEqual(caught.exception.code, 400)
+        self.assertIn("top_k", json.load(caught.exception)["error"]["message"])
+
+    # ---- stop_sequences, error types, count_tokens -------------------------------------
+    def events(self, raw):
+        """(event name, payload) pairs of an Anthropic SSE stream, in order."""
+        pairs, name = [], None
+        for line in raw.splitlines():
+            if line.startswith("event: "):
+                name = line[len("event: "):]
+            elif line.startswith("data: "):
+                pairs.append((name, json.loads(line[len("data: "):])))
+        return pairs
+
+    def error_of(self, call):
+        with self.assertRaises(HTTPError) as caught:
+            call()
+        self.addCleanup(caught.exception.close)
+        return caught.exception.code, json.load(caught.exception)
+
+    def test_client_stop_sequence_ends_the_turn_and_is_named(self):
+        self.engine.script = ("Hello ", "EN", "D and more", "tail")
+        with self.post(self.base_body(stop_sequences=["END"])) as response:
+            payload = json.load(response)
+        self.assertEqual(payload["content"], [{"type": "text", "text": "Hello "}])
+        self.assertEqual((payload["stop_reason"], payload["stop_sequence"]),
+                         ("stop_sequence", "END"))
+        self.assertEqual(self.engine.emitted, 3)   # generation stopped, not merely hidden
+
+    def test_streamed_stop_sequence_is_named_in_message_delta(self):
+        self.engine.script = ("Hello ", "EN", "D and more")
+        with self.post(self.base_body(stream=True, stop_sequences=["END"])) as response:
+            raw = response.read().decode()
+        events = self.events(raw)
+        text = "".join(p["delta"]["text"] for _name, p in events
+                       if p["type"] == "content_block_delta" and p["delta"]["type"] == "text_delta")
+        self.assertEqual(text, "Hello ")
+        delta = [p for name, p in events if name == "message_delta"][0]
+        self.assertEqual(delta["delta"], {"stop_reason": "stop_sequence", "stop_sequence": "END"})
+        self.assertEqual(delta["usage"], {"input_tokens": 11, "output_tokens": 3})
+
+    def test_role_marker_still_ends_the_turn_beside_client_stops(self):
+        self.engine.script = ("ready", "<|user|>", "END")
+        with self.post(self.base_body(stop_sequences=["END"])) as response:
+            payload = json.load(response)
+        self.assertEqual(payload["content"], [{"type": "text", "text": "ready"}])
+        self.assertEqual((payload["stop_reason"], payload["stop_sequence"]), ("end_turn", None))
+
+    def test_bad_stop_sequences_are_400(self):
+        for value in ("END", [""], [5]):
+            with self.subTest(value=value):
+                code, payload = self.error_of(
+                    lambda: self.post(self.base_body(stop_sequences=value)))
+                self.assertEqual((code, payload["error"]["type"]), (400, "invalid_request_error"))
+                self.assertIn("stop_sequences", payload["error"]["message"])
+        self.assertEqual(self.engine.prompts, [])
+
+    def test_error_types_follow_the_status(self):
+        code, payload = self.error_of(lambda: self.post(self.base_body(), {"x-api-key": "no"}))
+        self.assertEqual((code, payload["error"]["type"]), (401, "authentication_error"))
+        code, payload = self.error_of(lambda: self.post(self.base_body(model="other")))
+        self.assertEqual((code, payload["error"]["type"]), (404, "not_found_error"))
+        self.engine.script = None                  # iterating None: the engine call fails
+        code, payload = self.error_of(lambda: self.post(self.base_body()))
+        self.assertEqual((code, payload["type"], payload["error"]["type"]),
+                         (500, "error", "api_error"))
+
+    def test_engine_failure_mid_stream_sends_an_error_event(self):
+        self.engine.script = None
+        with self.post(self.base_body(stream=True)) as response:
+            raw = response.read().decode()
+        self.assertEqual(raw.count("event: error"), 1)
+        name, payload = self.events(raw)[-1]
+        self.assertEqual((name, payload["type"], payload["error"]["type"]),
+                         ("error", "error", "api_error"))
+
+    def test_openai_error_envelope_is_unchanged(self):
+        code, payload = self.error_of(lambda: self.post(
+            {"model": "other", "messages": [{"role": "user", "content": "x"}]},
+            path="/v1/chat/completions"))
+        self.assertEqual(code, 404)
+        self.assertEqual(payload["error"]["type"], "invalid_request_error")
+        self.assertNotIn("type", payload)
+
+    def test_count_tokens_estimates_without_generating(self):
+        body = {"model": "test-model", "system": "Be brief.",
+                "messages": [{"role": "user", "content": "Hi " * 100}]}
+        with self.post(body, path="/v1/messages/count_tokens") as response:
+            payload = json.load(response)
+        self.assertEqual(list(payload), ["input_tokens"])
+        self.assertGreater(payload["input_tokens"], 50)
+        self.server.tokens_per_char = 0.5          # what served prompts measured
+        with self.post(body, path="/v1/messages/count_tokens") as response:
+            measured = json.load(response)["input_tokens"]
+        self.assertGreater(measured, payload["input_tokens"])
+        self.assertEqual(self.engine.prompts, [])
+        code, payload = self.error_of(lambda: self.post(body, {"x-api-key": "no"},
+                                                        path="/v1/messages/count_tokens"))
+        self.assertEqual((code, payload["error"]["type"]), (401, "authentication_error"))
+
+    # ---- images end to end -----------------------------------------------------------
+    # The translation alone is not the contract: the picture has to reach the engine.
+    # The OpenAI path expands image parts into the family's placeholders and hands the
+    # patches to Engine.generate(image=...) beside the prompt; /v1/messages goes
+    # through the same expansion, so the placeholder count and the patches cannot
+    # disagree between the two endpoints.
+    IMAGE = {"type": "image", "source": {"type": "base64", "media_type": "image/png",
+                                         "data": "iVBORw0KGgo="}}
+
+    def fake_preprocess(self, data, model_dir):
+        self.preprocessed.append(data)
+        return b"\x00" * 16, 4, 4                 # 2x2 = 4 placeholders after merging
+
+    def test_image_block_reaches_the_glm53_engine(self):
+        self.preprocessed = []
+        messages = [{"role": "user", "content": [{"type": "text", "text": "what is this?"},
+                                                 self.IMAGE]}]
+        with patch("openai_server.ARCH", "glm53"), \
+             patch("openai_server._preprocess_image", self.fake_preprocess):
+            with self.post(self.base_body(messages=messages)) as response:
+                self.assertEqual(response.status, 200)
+        self.assertEqual(self.preprocessed, [b"\x89PNG\r\n\x1a\n"])
+        self.assertEqual(self.engine.images, [(b"\x00" * 16, 4, 4)])
+        self.assertIn("<|user|>what is this?<|begin_of_image|>" + "<|image|>" * 4
+                      + "<|end_of_image|><|assistant|>", self.engine.prompts[-1])
+
+    def test_tool_result_image_reaches_the_glm53_engine_after_the_observation(self):
+        self.preprocessed = []
+        messages = [
+            {"role": "user", "content": "read it"},
+            {"role": "assistant", "content": [
+                {"type": "tool_use", "id": "t1", "name": "Read", "input": {"p": "x.png"}}]},
+            {"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": "t1", "content": [self.IMAGE]}]},
+        ]
+        with patch("openai_server.ARCH", "glm53"), \
+             patch("openai_server._preprocess_image", self.fake_preprocess):
+            with self.post(self.base_body(messages=messages)) as response:
+                self.assertEqual(response.status, 200)
+        self.assertEqual(self.engine.images, [(b"\x00" * 16, 4, 4)])
+        prompt = self.engine.prompts[-1]
+        self.assertLess(prompt.index("<|observation|>"), prompt.index("<|begin_of_image|>"))
+        self.assertIn("<|user|><|begin_of_image|>" + "<|image|>" * 4 + "<|end_of_image|>",
+                      prompt)
+
+    def test_two_images_are_refused_like_the_openai_path(self):
+        self.preprocessed = []
+        messages = [{"role": "user", "content": [self.IMAGE, self.IMAGE]}]
+        with patch("openai_server.ARCH", "glm53"), \
+             patch("openai_server._preprocess_image", self.fake_preprocess):
             with self.assertRaises(HTTPError) as caught:
-                self.post(self.base_body(**{field: value}))
-            self.addCleanup(caught.exception.close)
-            self.assertEqual(caught.exception.code, 400)
-            self.assertIn(field, json.load(caught.exception)["error"]["message"])
+                self.post(self.base_body(messages=messages))
+        self.addCleanup(caught.exception.close)
+        self.assertEqual(caught.exception.code, 400)
+        self.assertIn("one image per request", json.load(caught.exception)["error"]["message"])
+        self.assertEqual(self.engine.images, [])
 
 
 if __name__ == "__main__":

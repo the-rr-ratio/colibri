@@ -6,6 +6,8 @@ measured warm and published as cold. These tests run on any host by
 mocking sys.platform and the two win32 probes.
 """
 import ctypes
+import contextlib
+import io
 import os
 import subprocess
 import sys
@@ -69,6 +71,60 @@ class MachineInfoWin32Test(unittest.TestCase):
         self.assertEqual(info["ram"], "?")
 
 
+class MemoryBudgetTest(unittest.TestCase):
+    def test_invalid_memory_budgets_stop_before_machine_or_engine_work(self):
+        for value in ("nan", "inf", "-inf", "0", "-1"):
+            with self.subTest(value=value), \
+                 mock.patch.object(datapoint, "machine_info") as machine, \
+                 contextlib.redirect_stderr(io.StringIO()) as error:
+                with self.assertRaises(SystemExit) as result:
+                    datapoint.main(["--snap", "/model", "--memory-gb=" + value])
+                self.assertEqual(result.exception.code, 2)
+                self.assertIn("--memory-gb must be positive and finite", error.getvalue())
+                machine.assert_not_called()
+
+    def test_positive_fractional_memory_is_accepted(self):
+        with mock.patch.object(datapoint, "machine_info", side_effect=RuntimeError("reached")):
+            with self.assertRaisesRegex(RuntimeError, "reached"):
+                datapoint.main(["--snap", "/model", "--memory-gb", "1.5"])
+
+
+class IOBenchDatapointTest(unittest.TestCase):
+    def test_missing_iobench_omits_result_without_losing_report(self):
+        with tempfile.TemporaryDirectory() as directory:
+            missing = str(Path(directory) / "missing-iobench")
+            error = io.StringIO()
+            with contextlib.redirect_stderr(error):
+                result = datapoint.run_iobench(missing, "shard.safetensors", 1)
+        self.assertIsNone(result)
+        self.assertIn("iobench", error.getvalue())
+        self.assertIn("disk result omitted", error.getvalue())
+
+    def test_direct_result_is_reported_as_cold_disk_throughput(self):
+        result = subprocess.CompletedProcess(
+            args=["iobench"], returncode=0,
+            stdout="O_DIRECT x8 threads: 64 reads -> 2.50 GB/s\n", stderr="")
+        with mock.patch.object(datapoint.subprocess, "run", return_value=result):
+            self.assertEqual(datapoint.run_iobench("iobench", "shard", 1), 2.5)
+
+    def test_direct_fallback_is_not_reported_as_cold_disk_throughput(self):
+        result = subprocess.CompletedProcess(
+            args=["iobench"], returncode=0,
+            stdout="buffered x8 threads: 64 reads -> 3.25 GB/s\n",
+            stderr="O_DIRECT is unavailable; using buffered I/O\n")
+        with mock.patch.object(datapoint.subprocess, "run", return_value=result):
+            self.assertIsNone(datapoint.run_iobench("iobench", "shard", 1))
+            self.assertEqual(datapoint.run_iobench("iobench", "shard", 0), 3.25)
+
+    def test_failed_iobench_cannot_supply_a_disk_result(self):
+        result = subprocess.CompletedProcess(
+            args=["iobench"], returncode=1,
+            stdout="O_DIRECT x8 threads: 64 reads -> 3.25 GB/s\n",
+            stderr="pread: Invalid argument\n")
+        with mock.patch.object(datapoint.subprocess, "run", return_value=result):
+            self.assertIsNone(datapoint.run_iobench("iobench", "shard", 1))
+
+
 class PersistentDatapointTest(unittest.TestCase):
     def setUp(self):
         self.family = SimpleNamespace(
@@ -129,6 +185,24 @@ class PersistentDatapointTest(unittest.TestCase):
             render_chat_for_arch=lambda messages, enable_thinking: (
                 f"rendered:{messages[0]['content']}:{enable_thinking}"),
         )
+
+    def test_prompts_take_the_checkpoints_own_template(self):
+        # #3174: a Qwen3-Coder snapshot was rendered with the qwen36 family's template
+        # (ARCH alone) and ended most turns on the first token; the server's flavor is used.
+        runtime = self._runtime()
+        runtime.detect_chat_flavor = lambda family_id, snap: f"flavor-of-{snap}"
+        runtime.render_chat_for_arch = lambda messages, enable_thinking: (
+            f"{runtime.CHAT_FLAVOR}:{messages[0]['content']}")
+        with tempfile.TemporaryDirectory() as tmp:
+            executable = Path(tmp) / "deepseek_v4"
+            executable.touch()
+            with mock.patch.dict(os.environ, {}, clear=True):
+                datapoint.run_persistent_engine(
+                    str(executable), "/model", "hello", 8, 0, 1, 16,
+                    memory_gb=64, runtime=runtime, physical_cores=8)
+        calls = self.instances[0].calls
+        self.assertEqual(len(calls), 6)
+        self.assertTrue(all(call[0].startswith("flavor-of-/model:") for call in calls), calls)
 
     def test_default_campaign_uses_rotating_prompts_as_primary_workload(self):
         runtime = self._runtime()
@@ -333,6 +407,21 @@ class PersistentDatapointTest(unittest.TestCase):
 
 
 class FreshDatapointTest(unittest.TestCase):
+    def test_qwen36_reads_a_utf8_prompt_file_and_actual_token_count(self):
+        for name in ("qwen36", "qwen36.exe"):
+            with self.subTest(name=name):
+                def fake_run(command, **kwargs):
+                    self.assertEqual(Path(command[3]).read_text(encoding="utf-8"), "caffè 世界")
+                    self.assertIsNone(kwargs["input"])
+                    self.assertEqual(kwargs["env"]["N_NEW"], "7")
+                    return subprocess.CompletedProcess(command, 0, stdout="", stderr=(
+                        "resident weights loaded in 1.5s | RSS after load: 19.0 GB\n"
+                        "Speed: 2.00 tok/s (1.5s for 3 tokens)\n"))
+                with mock.patch.object(datapoint.subprocess, "run", side_effect=fake_run):
+                    rows = datapoint.run_fresh_engine(name, "/model", "caffè 世界", 7, 1, 3, 8)
+                self.assertEqual(rows[0]["tokens"], 3)
+                self.assertEqual(rows[0]["gen_s"], 1.5)
+
     def test_qwen38_receives_a_temporary_prompt_file_and_exact_generation_cap(self):
         observed = {}
 
